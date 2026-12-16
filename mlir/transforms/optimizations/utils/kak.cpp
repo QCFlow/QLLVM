@@ -25,6 +25,7 @@
 #include <random>
 #include "kak.hpp"
 #include "gate_matrix.hpp"
+#include "synthesis_cache.hpp"
 
 #define _USE_MATH_DEFINES
 constexpr double TOLERANCE = 1e-15;
@@ -598,22 +599,32 @@ void mergeVectors(std::vector<qllvm::kak::TMP_OP> &vec1, std::vector<qllvm::kak:
     vec1.insert(vec1.end(), vec2.begin(), vec2.end());
 }
 
-KAK::SynthesisResult KAK::expand(Eigen::Matrix4cd unitary, std::vector<size_t> bits,std::unordered_set<std::string>  basic_gate_set) {
+std::optional<Eigen::Matrix4cd>
+KAK::referenceUnitary(const Eigen::Matrix4cd &unitary) const {
+  if (!isUnitary(unitary))
+    return std::nullopt;
+  auto result = kakDecomposition(unitary);
+  if (!result.has_value())
+    return std::nullopt;
+  return result->toMat();
+}
+
+std::vector<qllvm::kak::TMP_OP> KAK::expand(Eigen::Matrix4cd unitary, std::vector<size_t> bits,std::unordered_set<std::string>  basic_gate_set) {
+  if (auto *cache = qllvm::synthesis::currentCache) {
+    const std::string key = qllvm::synthesis::matrix4cdCacheKey(unitary, basic_gate_set);
+    std::vector<qllvm::kak::TMP_OP> cached;
+    if (cache->expand2q.find(key, cached)) return cached;
+  }
   if (!isUnitary(unitary)) {
     if (synthesis::allowDiagnostic()) std::cerr << "expand: input not unitary\n";
-    return std::nullopt;
+    std::vector<qllvm::kak::TMP_OP> tmp;
+    return tmp;
   }
-  // Modified 2026-11-24: recognize only a bit-exact scalar identity here.
-  // No tolerance or approximation budget is spent by this fast path.
-  bool identity = true;
-  for (int row = 0; row < 4; ++row)
-    for (int col = 0; col < 4; ++col)
-      identity &= unitary(row, col) == (row == col ? unitary(0, 0) : std::complex<double>(0, 0));
-  if (identity) return std::vector<TMP_OP>{};
   auto result = kakDecomposition(unitary);
   if (!result.has_value()) {
     if (synthesis::allowDiagnostic()) std::cerr << "expand: kak decomposition failed\n";
-    return std::nullopt;
+    std::vector<qllvm::kak::TMP_OP> tmp;
+    return tmp;
   }
   
   if (!qllvm::matrix::sameLocalUnitary(unitary, result->toMat())) {
@@ -683,6 +694,8 @@ KAK::SynthesisResult KAK::expand(Eigen::Matrix4cd unitary, std::vector<size_t> b
     if (synthesis::allowDiagnostic()) std::cerr << "expand: " << error.what() << "\n";
     return {};
   }
+  if (auto *cache = qllvm::synthesis::currentCache)
+    cache->expand2q.insert(qllvm::synthesis::matrix4cdCacheKey(unitary, basic_gate_set), gates);
   return gates;
 }
 

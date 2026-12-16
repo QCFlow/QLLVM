@@ -11,8 +11,6 @@
  * copyright notice, and modified files need to carry a notice indicating
  * that they have been altered from the originals.
  */
-#include "utils/mutation_tracking.hpp"
-#include "utils/depth_transfer.hpp"
 #include "ConsolidateBlocks.hpp"
 #include "gen_qasm.hpp"
 #include "Quantum/QuantumOps.h"
@@ -25,7 +23,6 @@
 #include "mlir/Target/LLVMIR.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/Passes.h"
-#include "llvm/Support/raw_ostream.h"
 #include <iostream>
 #include <string>
 #include <utility>
@@ -35,11 +32,8 @@
 #include "utils/gate_matrix.hpp"
 #include "utils/get_matrix.hpp"
 #include "utils/kak.hpp"
-#include "utils/local_unitary.hpp"
-#include "utils/synthesis_diagnostics.hpp"
 #include "utils/synthesis_cache.hpp"
 #include "CommutativeCancellationPass.hpp"
-#include <algorithm>
 #include <Eigen/Dense>
 #include <eigen3/unsupported/Eigen/KroneckerProduct>
 #include <eigen3/unsupported/Eigen/MatrixFunctions>
@@ -48,92 +42,153 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdio>
-#include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/DenseMap.h"
-#include <limits>
+#include <llvm/ADT/DenseMap.h>
 
 namespace qllvm {
 using namespace std::complex_literals;
+
+namespace {
+llvm::DenseMap<uint64_t, Eigen::MatrixXcd> gGateMatByLocation;
+
+static int gateLocation(mlir::quantum::ValueSemanticsInstOp op) {
+  return op.getOperation()
+      ->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location"))
+      .getInt();
+}
+
+static Eigen::MatrixXcd gateMatCached(mlir::quantum::ValueSemanticsInstOp &op, int orient) {
+  const int loc = gateLocation(op);
+  const uint64_t key = (uint64_t(uint32_t(loc)) << 32) | uint32_t(orient & 1);
+  if (auto it = gGateMatByLocation.find(key); it != gGateMatByLocation.end())
+    return it->second;
+  const Eigen::MatrixXcd mat = qllvm::matrix::getGateMat(op, orient);
+  return gGateMatByLocation.insert({key, mat}).first->second;
+}
+} // namespace
+
 void ConsolidateBlocks::getDependentDialects(DialectRegistry &registry) const {
   registry.insert<LLVM::LLVMDialect>();
 }
 
-// Modified 2026-11-24: temporary analysis belongs to this pass invocation.
-// No operation attributes or process-global tables carry collection state.
-struct BlockCollectionState {
-  using Wire = std::pair<std::string, int64_t>;
-  std::unordered_map<std::string, int> registers;
-  llvm::DenseMap<mlir::Operation *, std::vector<Wire>> wires;
-  llvm::DenseMap<mlir::Operation *, size_t> order;
-  llvm::DenseSet<mlir::Operation *> selected, traversedSingles;
-  const std::unordered_set<std::string> &basis;
-  std::string basisKey;
-  explicit BlockCollectionState(const std::unordered_set<std::string> &basis)
-      : basis(basis), basisKey(synthesis::basisKey(basis)) {}
-};
-
-static std::vector<std::pair<std::string, int64_t>> blockWires(
-    BlockCollectionState &state, mlir::quantum::ValueSemanticsInstOp op) {
-  auto found = state.wires.find(op.getOperation());
-  if (found != state.wires.end()) return found->second;
-  return OP::getbit_from_muti_valueSemanticsInstOp(op);
-}
+std::unordered_map<std::string, int> qbit_vect;
+std::unordered_map<int, std::vector<std::pair<std::string, int64_t>>> hashTableindex;
+std::unordered_set<std::string> basic_gateset;
 
 // calculate the matrix of single-qubit or two-qubit quantum gate block
-Eigen::MatrixXcd totalMat(std::vector<mlir::quantum::ValueSemanticsInstOp> &blocks) {
-  // The public single-wire helper is also used by target-specific lowering;
-  // it must not depend on an earlier pass's location attributes or tables.
-  if (std::all_of(blocks.begin(), blocks.end(), [](auto op) {
-        return op.getNumResults() == 1;
-      })) {
-    Eigen::Matrix2cd accumulated = Eigen::Matrix2cd::Identity();
-    for (auto it = blocks.rbegin(); it != blocks.rend(); ++it)
-      accumulated = accumulated * matrix::getGateMat(*it, 0);
-    return accumulated;
-  }
-  std::vector<std::pair<std::string, int64_t>> support;
-  std::vector<std::vector<std::pair<std::string, int64_t>>> wires;
-  OP::QuantumWireResolver resolver;
-  for (auto op : blocks) {
-    wires.emplace_back();
-    for (auto value : op.qubits()) {
-      auto wire = resolver.resolve(value);
-      wires.back().push_back(wire);
-      if (std::find(support.begin(), support.end(), wire) == support.end())
-        support.push_back(wire);
+Eigen::MatrixXcd totalMat(std::vector<mlir::quantum::ValueSemanticsInstOp> &blocks){
+  int current_bit = 0;
+  int total_bit = 0;
+  bool Positive = true;
+
+  static const Eigen::Matrix2cd id_op = Eigen::Matrix2cd::Identity();
+  Eigen::MatrixXcd total_mat;
+  Eigen::MatrixXcd current_mat;
+  Eigen::MatrixXcd temp1;
+  Eigen::MatrixXcd temp2;
+
+  std::vector<std::pair<std::string, int64_t>> total_qbits_index;
+  std::pair<std::string, int64_t> index_1qbits;
+  bool first = true;
+
+  for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) {
+    auto &op = *it;
+    current_bit = op.getNumResults();
+    auto number = op.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+    const auto &current_qbits_index = hashTableindex[number];
+    if(current_bit > 1){
+      Positive = qllvm::matrix::ForwardOrReverse(current_qbits_index,qbit_vect);
+      if(Positive){
+        current_mat = gateMatCached(op, 0);
+      }else{
+        current_mat = gateMatCached(op, 1);
+      }
+    }else{
+      current_mat = gateMatCached(op, 0);
+      index_1qbits = current_qbits_index.front();
+    }
+
+    if(first)
+    {
+      first = false;
+      total_mat = current_mat;
+      total_bit = current_bit;
+      if(current_bit == 1){
+        total_qbits_index.emplace_back(index_1qbits);
+      }else{
+        if(!Positive){
+          total_qbits_index.emplace_back(current_qbits_index.back());
+          total_qbits_index.emplace_back(current_qbits_index.front());
+        }else{
+          total_qbits_index = current_qbits_index;
+        }
+      }  
+    }else{
+      if(current_bit == total_bit){
+        if(current_bit == 2){
+          total_mat = total_mat * current_mat;
+        }else if(current_bit == 1){
+          total_qbits_index.emplace_back(index_1qbits);
+          if(index_1qbits == total_qbits_index.front()){
+            total_mat = total_mat * current_mat;
+            total_qbits_index.pop_back();
+          }else{
+            auto if_positive = qllvm::matrix::ForwardOrReverse(total_qbits_index,qbit_vect);
+            if(if_positive){
+              temp1 = Eigen::kroneckerProduct(id_op,total_mat);
+              temp2 = Eigen::kroneckerProduct(current_mat,id_op);
+              total_mat = temp1 * temp2;
+              total_bit = 2;
+            }else{
+              temp1 = Eigen::kroneckerProduct(total_mat,id_op);
+              temp2 = Eigen::kroneckerProduct(id_op,current_mat);
+              total_mat = temp1 * temp2;
+              total_bit = 2;
+              total_qbits_index.pop_back();
+              total_qbits_index.insert(total_qbits_index.begin(),index_1qbits);
+            }
+          }
+            
+        }
+      }else if(current_bit < total_bit){
+        if(index_1qbits == total_qbits_index.front()){
+          // temp1 = Eigen::kroneckerProduct(current_mat,id_op);
+          temp1 = Eigen::kroneckerProduct(id_op,current_mat);
+        }else{
+          temp1 = Eigen::kroneckerProduct(current_mat,id_op);
+          // temp1 = Eigen::kroneckerProduct(id_op,current_mat);
+        }
+        total_mat = total_mat * temp1;
+      }else if(current_bit > total_bit){
+        index_1qbits = total_qbits_index.front();
+        total_qbits_index.clear();
+        if(!Positive){
+          total_qbits_index.emplace_back(current_qbits_index.back());
+          total_qbits_index.emplace_back(current_qbits_index.front());
+        }else{
+          total_qbits_index = current_qbits_index;
+        }
+
+        if(total_qbits_index.front() == index_1qbits){
+          // temp1 = Eigen::kroneckerProduct(total_mat,id_op);
+          temp1 = Eigen::kroneckerProduct(id_op,total_mat);
+        }else{
+          // temp1 = Eigen::kroneckerProduct(id_op,total_mat);
+          temp1 = Eigen::kroneckerProduct(total_mat,id_op);
+        }
+        total_bit = 2;
+        total_mat = temp1 * current_mat;
+      }
     }
   }
-  if (support.size() > 2) throw std::runtime_error("Local matrix support exceeds two wires");
-  std::sort(support.begin(), support.end());
-  Eigen::MatrixXcd accumulated = Eigen::MatrixXcd::Identity(1 << support.size(), 1 << support.size());
-  for (size_t i = 0; i < blocks.size(); ++i) {
-    std::vector<size_t> axes;
-    for (const auto &wire : wires[i])
-      axes.push_back(std::distance(support.begin(), std::find(support.begin(), support.end(), wire)));
-    accumulated = matrix::embedLocalUnitary(matrix::getGateMat(blocks[i], 0), axes, support.size()) * accumulated;
-  }
-  return accumulated;
+  return total_mat;
 }
 
 //   find the single-qubit quantum gate block
 void find_runs(std::vector<mlir::quantum::ValueSemanticsInstOp> &current_run,
-                mlir::quantum::ValueSemanticsInstOp op,int owner_or_user,
-                llvm::DenseSet<mlir::Operation *> *visited){
-  // The initial collection is read-only: use a local set instead of repeatedly
-  // rebuilding operation attribute dictionaries. Other callers retain their
-  // existing onebit attribute contract.
-  auto firstVisit = [&](mlir::quantum::ValueSemanticsInstOp gate) {
-    if (visited) return visited->insert(gate.getOperation()).second;
-    auto flag = gate->getAttrOfType<mlir::IntegerAttr>("onebit");
-    if (flag && flag.getInt()) return false;
-    mlir::OpBuilder builder(gate);
-    gate->setAttr("onebit",builder.getI32IntegerAttr(1));
-    return true;
-  };
+                mlir::quantum::ValueSemanticsInstOp op,int owner_or_user){
   //current_run: the incomplete run sequence, op: the current gate, owner_or_user=0 find the previous gate, owner_or_user=1 find the next gate
   mlir::quantum::ValueSemanticsInstOp op_t;
   op_t = op;
-  if (op.name() == "reset" || op.name() == "mz") return;
   while(true){
     auto operand = op_t.getOperand(0);
     auto operation = operand.dyn_cast_or_null<mlir::OpResult>().getOwner();
@@ -142,13 +197,16 @@ void find_runs(std::vector<mlir::quantum::ValueSemanticsInstOp> &current_run,
     auto return_value = *op_t.result().begin();
     if(owner_or_user == 0){
       if(owner){
-        if (owner->getBlock() != op_t->getBlock()) return;
         if(owner.getNumResults() == 1){
-          if(owner.name() == "mz" || owner.name() == "reset"){
+          if(owner.name() == "mz"){
             return;
           }
-          if(firstVisit(owner)){
+          // label the onebit, represent that the single-qubit gate has been found, ensure that there is no duplicate single-qubit gate sequence
+          int onebit = owner.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("onebit")).getInt();
+          if(onebit == 0){
             current_run.insert(current_run.begin(), owner);
+            mlir::OpBuilder rewriter(owner);
+            owner.getOperation()->setAttr(llvm::StringRef("onebit"),mlir::IntegerAttr::get(rewriter.getI32Type(), 1));
             op_t = owner;
           }else{
             return;
@@ -165,11 +223,12 @@ void find_runs(std::vector<mlir::quantum::ValueSemanticsInstOp> &current_run,
         auto user = *return_value.user_begin();
         // cast to a inst op
         if (auto next_inst = dyn_cast_or_null<mlir::quantum::ValueSemanticsInstOp>(user)) {
-          if (next_inst.name() == "reset" || next_inst.name() == "mz" ||
-              next_inst->getBlock() != op_t->getBlock()) return;
-          if(next_inst.getNumResults() == 1){
-            if(firstVisit(next_inst)){
+          if(next_inst.getNumResults() == 1){    
+            int onebit = next_inst.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("onebit")).getInt();
+            if(onebit == 0){
               current_run.emplace_back(next_inst);
+            mlir::OpBuilder rewriter(next_inst);
+              next_inst.getOperation()->setAttr(llvm::StringRef("onebit"),mlir::IntegerAttr::get(rewriter.getI32Type(), 1));
               op_t = next_inst;
             }else{
               return;
@@ -183,41 +242,51 @@ void find_runs(std::vector<mlir::quantum::ValueSemanticsInstOp> &current_run,
       }else{
         return;
       }
-    }
+    } 
   }
-
+  
 }
 
-bool judge_same_index(BlockCollectionState &state,std::vector<std::pair<std::string, int64_t>> index_block,std::vector<mlir::quantum::ValueSemanticsInstOp> &sideop,mlir::quantum::ValueSemanticsInstOp &op,int owner_user){
+bool judge_same_index(std::vector<std::pair<std::string, int64_t>> index_block,std::vector<mlir::quantum::ValueSemanticsInstOp> &sideop,mlir::quantum::ValueSemanticsInstOp &op,int owner_user){
   /*
   index_block: the index of the block
   op: the current quantum gate
   sideop: the outermost quantum gate
   owner_user:  owner_user = 0 the leftmost, owner_user = 1 the rightmost
-  */
-
+  */ 
+  
   mlir::quantum::ValueSemanticsInstOp tmp_op;
-  mlir::quantum::ValueSemanticsInstOp tmp_op2;
+  mlir::quantum::ValueSemanticsInstOp tmp_op2; 
 
   // to ensure that the gate does not appear in different blocks
-  if(state.selected.count(op.getOperation())){
+  if(op.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("selected")).getInt()){
     return false;
   }
-  // Modified for correctness: reset/measurement are unitary-block boundaries.
-  if (op.name() == "mz" || op.name() == "reset") return false;
-  // check if the index is the same
-  if(op.getNumResults() == 1){
-    return true;
+  // Single-qubit gates must act on a wire in this block (never accept all 1q ops).
+  if (op.getNumResults() == 1) {
+    if (index_block.empty())
+      return false;
+    auto number =
+        op.getOperation()
+            ->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location"))
+            .getInt();
+    const auto &wire = hashTableindex[number].front();
+    for (const auto &idx : index_block) {
+      if (idx == wire)
+        return true;
+    }
+    return false;
   }
 
   // the current is a two-qubit quantum gate
   if(op.getNumResults() == 2){
     // get the index of the current quantum gate
-    auto index = blockWires(state, op);
+    auto number = op.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+    auto index = hashTableindex[number];
     // find the position of the original quantum gate index in the current quantum gate index
     auto it1 = std::find(index_block.begin(), index_block.end(), index.front());
     auto it2 = std::find(index_block.begin(), index_block.end(), index.back());
-
+    
     // the index of the current quantum gate is the same as the index of the block
     if(it1 != index_block.end() && it2 != index_block.end()){
       tmp_op = sideop.front();
@@ -263,7 +332,7 @@ bool judge_same_index(BlockCollectionState &state,std::vector<std::pair<std::str
 }
 
 void update_sizeop(std::vector<mlir::quantum::ValueSemanticsInstOp> &sideop,mlir::quantum::ValueSemanticsInstOp &op,int owner_user){
-
+ 
   mlir::quantum::ValueSemanticsInstOp tmp_op;
   mlir::quantum::ValueSemanticsInstOp tmp_op2;
 
@@ -344,7 +413,7 @@ void update_sizeop(std::vector<mlir::quantum::ValueSemanticsInstOp> &sideop,mlir
 
 }
 
-void find_blocks(BlockCollectionState &state,std::vector<mlir::quantum::ValueSemanticsInstOp> &current_block,
+void find_blocks(std::vector<mlir::quantum::ValueSemanticsInstOp> &current_block, 
 mlir::quantum::ValueSemanticsInstOp &op,std::vector<std::pair<std::string, int64_t>> &total_index,std::vector<mlir::quantum::ValueSemanticsInstOp> &sideop,
                       int owner_or_user){
   std::vector<mlir::quantum::ValueSemanticsInstOp> list_owner;
@@ -368,7 +437,7 @@ mlir::quantum::ValueSemanticsInstOp &op,std::vector<std::pair<std::string, int64
         }else{
           list_owner.clear();
           list_owner.emplace_back(owner);
-          find_runs(list_owner,owner,0,&state.traversedSingles);
+          find_runs(list_owner,owner,0);
           all_owner.emplace_back(list_owner);
         }
       }
@@ -377,9 +446,10 @@ mlir::quantum::ValueSemanticsInstOp &op,std::vector<std::pair<std::string, int64
       return;
     }
     if(num == 2){
-      auto current_qbits_index = blockWires(state, op);
+      auto number = op.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+      auto current_qbits_index = hashTableindex[number];
 
-      bool Positive = qllvm::matrix::ForwardOrReverse(current_qbits_index,state.registers);
+      bool Positive = qllvm::matrix::ForwardOrReverse(current_qbits_index,qbit_vect);
       if(!Positive){
         reverse(all_owner.begin(),all_owner.end());
       }
@@ -391,7 +461,7 @@ mlir::quantum::ValueSemanticsInstOp &op,std::vector<std::pair<std::string, int64
     int i = 0;
     for(auto &owner_list: all_owner){
       auto owner = owner_list.front();
-      if(judge_same_index(state,total_index,sideop,owner,0)){
+      if(judge_same_index(total_index,sideop,owner,0)){
         if(i == 0){
           tmp_op1 = owner;
           i++;
@@ -400,17 +470,18 @@ mlir::quantum::ValueSemanticsInstOp &op,std::vector<std::pair<std::string, int64
         }
         current_block.insert(current_block.begin(),owner_list.begin(),owner_list.end());
         for(auto &op1:owner_list){
-          state.selected.insert(op1.getOperation());
+          mlir::OpBuilder rewriter(op1);
+          op1.getOperation()->setAttr(llvm::StringRef("selected"),mlir::IntegerAttr::get(rewriter.getI32Type(), 1));
         }
 
         update_sizeop(sideop,owner,0);
       }
     }
-
+    
     if(tmp_op1 != NULL && tmp_op2 == NULL){
-      find_blocks(state,current_block,tmp_op1,total_index,sideop,0);
+      find_blocks(current_block,tmp_op1,total_index,sideop,0);
     }else if(tmp_op1 != NULL && tmp_op2 != NULL && sideop.size() == 1){
-      find_blocks(state,current_block,tmp_op2,total_index,sideop,0);
+      find_blocks(current_block,tmp_op2,total_index,sideop,0);
     }else if(tmp_op1 != NULL && tmp_op2 != NULL && sideop.size() == 2){
       auto operand = tmp_op1.getOperand(0);
       auto operation = operand.dyn_cast_or_null<mlir::OpResult>().getOwner();
@@ -419,12 +490,12 @@ mlir::quantum::ValueSemanticsInstOp &op,std::vector<std::pair<std::string, int64
       auto operation2 = operand2.dyn_cast_or_null<mlir::OpResult>().getOwner();
       auto owner2 = dyn_cast_or_null<mlir::quantum::ValueSemanticsInstOp>(operation2);
       if(owner != NULL && owner2 != NULL){
-        if(judge_same_index(state,total_index,sideop,owner,0) && judge_same_index(state,total_index,sideop,owner2,0)){
-          find_blocks(state,current_block,tmp_op1,total_index,sideop,0);
+        if(judge_same_index(total_index,sideop,owner,0) && judge_same_index(total_index,sideop,owner2,0)){
+          find_blocks(current_block,tmp_op1,total_index,sideop,0);
         }
       }
     }
-
+    
   }else if(owner_or_user == 1){
     std::vector<std::vector<mlir::quantum::ValueSemanticsInstOp>> all_user;
     tmp_op1 = NULL;
@@ -448,7 +519,7 @@ mlir::quantum::ValueSemanticsInstOp &op,std::vector<std::pair<std::string, int64
           }else{
             list_owner.clear();
             list_owner.emplace_back(next_inst);
-            find_runs(list_owner,next_inst,1,&state.traversedSingles);
+            find_runs(list_owner,next_inst,1);
             all_user.emplace_back(list_owner);
           }
         }
@@ -459,9 +530,10 @@ mlir::quantum::ValueSemanticsInstOp &op,std::vector<std::pair<std::string, int64
     }
 
     if(num == 2){
-      auto current_qbits_index = blockWires(state, op);
+      auto number = op.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+      auto current_qbits_index = hashTableindex[number];
 
-      bool Positive = qllvm::matrix::ForwardOrReverse(current_qbits_index,state.registers);
+      bool Positive = qllvm::matrix::ForwardOrReverse(current_qbits_index,qbit_vect);
       if(!Positive){
         reverse(all_user.begin(),all_user.end());
       }
@@ -474,8 +546,8 @@ mlir::quantum::ValueSemanticsInstOp &op,std::vector<std::pair<std::string, int64
     for(auto &user_list: all_user){
       auto user = user_list.front();
 
-      if(judge_same_index(state,total_index,sideop,user,1)){
-
+      if(judge_same_index(total_index,sideop,user,1)){
+      
         if(i == 0){
           tmp_op1 = user_list.back();
           i++;
@@ -484,17 +556,18 @@ mlir::quantum::ValueSemanticsInstOp &op,std::vector<std::pair<std::string, int64
         }
         current_block.insert(current_block.end(),user_list.begin(),user_list.end());
         for(auto &op1:user_list){
-          state.selected.insert(op1.getOperation());
+          mlir::OpBuilder rewriter(op1);
+          op1.getOperation()->setAttr(llvm::StringRef("selected"),mlir::IntegerAttr::get(rewriter.getI32Type(), 1));
         }
         user = user_list.back();
         update_sizeop(sideop,user,1);
       }
     }
 
-    if(tmp_op1 != NULL && tmp_op2 == NULL){
-      find_blocks(state,current_block,tmp_op1,total_index,sideop,1);
+    if(tmp_op1 != NULL && tmp_op2 == NULL){ 
+      find_blocks(current_block,tmp_op1,total_index,sideop,1);
     }else if(tmp_op1 != NULL && tmp_op2 != NULL && sideop.size() == 1){
-      find_blocks(state,current_block,tmp_op2,total_index,sideop,1);
+      find_blocks(current_block,tmp_op2,total_index,sideop,1);
     }else if(tmp_op1 != NULL && tmp_op2 != NULL && sideop.size() == 2){
       auto return_value = *tmp_op1.result().begin();
       auto return_value2 = *tmp_op2.result().begin();
@@ -510,8 +583,8 @@ mlir::quantum::ValueSemanticsInstOp &op,std::vector<std::pair<std::string, int64
       }
 
       if(next_inst != NULL && next_inst2 != NULL){
-        if(judge_same_index(state,total_index,sideop,next_inst,1) && judge_same_index(state,total_index,sideop,next_inst2,1)){
-          find_blocks(state,current_block,tmp_op1,total_index,sideop,1);
+        if(judge_same_index(total_index,sideop,next_inst,1) && judge_same_index(total_index,sideop,next_inst2,1)){
+          find_blocks(current_block,tmp_op1,total_index,sideop,1);
         }
       }
     }
@@ -547,21 +620,79 @@ bool allClose(const Eigen::MatrixBase<Derived> &in_mat1,
   return false;
 }
 
-// Modified 2026-11-21: cache only bit-identical one-qubit synthesis inputs
-// within this pass/basis. No SSA handles or rounded angles enter the cache.
-using OneQubitSynthesisCache = synthesis::Memo<std::vector<qllvm::utils::qop_t>>;
-static std::string oneQubitMatrixKey(const Eigen::Matrix2cd &matrix) {
-  std::string key;
-  key.reserve(8 * sizeof(double));
-  for (int row = 0; row < 2; ++row)
-    for (int col = 0; col < 2; ++col) {
-      double real = matrix(row,col).real(), imaginary = matrix(row,col).imag();
-      key.append(reinterpret_cast<const char *>(&real), sizeof(real));
-      key.append(reinterpret_cast<const char *>(&imaginary), sizeof(imaginary));
+static bool equivalentUpToGlobalPhase(const Eigen::MatrixXcd &ref,
+                                      const Eigen::MatrixXcd &got,
+                                      double tol = 1e-7) {
+  if (ref.rows() != got.rows() || ref.cols() != got.cols())
+    return false;
+  std::complex<double> alpha(1, 0);
+  bool have = false;
+  for (int r = 0; r < ref.rows(); ++r) {
+    for (int c = 0; c < ref.cols(); ++c) {
+      if (std::abs(ref(r, c)) > tol) {
+        if (std::abs(got(r, c)) <= tol)
+          return false;
+        alpha = got(r, c) / ref(r, c);
+        have = true;
+        goto found_phase;
+      }
     }
-  return key;
+  }
+found_phase:
+  if (!have)
+    return true;
+  for (int r = 0; r < ref.rows(); ++r)
+    for (int c = 0; c < ref.cols(); ++c)
+      if (std::abs(alpha * ref(r, c) - got(r, c)) > tol)
+        return false;
+  return true;
 }
-void del_1q_sequence(BlockCollectionState &state,std::vector<mlir::quantum::ValueSemanticsInstOp> &run,std::vector<mlir::quantum::ValueSemanticsInstOp> &deadOps, OneQubitSynthesisCache &cache){
+
+/// Product of KAK synthesis gates on logical qubits 0 (lsb) and 1 (msb).
+static Eigen::MatrixXcd totalMatFromKakTmp(
+    const std::vector<qllvm::kak::TMP_OP> &ops) {
+  static const Eigen::Matrix2cd id2 = Eigen::Matrix2cd::Identity();
+  Eigen::MatrixXcd total_mat;
+  bool first = true;
+  int total_bit = 0;
+
+  for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
+    const auto &op = *it;
+    qllvm::matrix::qop_t qop{op.name, op.params};
+    Eigen::MatrixXcd current_mat;
+    const int current_bit = static_cast<int>(op.indexs.size());
+    if (current_bit == 1) {
+      current_mat = qllvm::matrix::getSingleGateMat(qop);
+    } else {
+      const bool forward = op.indexs.front() < op.indexs.back();
+      current_mat = qllvm::matrix::getGateMat(qop, forward ? 0 : 1);
+    }
+
+    if (first) {
+      first = false;
+      total_mat = current_mat;
+      total_bit = current_bit;
+      continue;
+    }
+
+    if (current_bit == total_bit) {
+      total_mat = total_mat * current_mat;
+    } else if (current_bit == 1 && total_bit == 2) {
+      const int wire = op.indexs.front();
+      if (wire == 0)
+        total_mat = total_mat * Eigen::kroneckerProduct(id2, current_mat);
+      else
+        total_mat = total_mat * Eigen::kroneckerProduct(current_mat, id2);
+    } else if (current_bit == 2 && total_bit == 1) {
+      Eigen::MatrixXcd temp1 = Eigen::kroneckerProduct(id2, total_mat);
+      total_mat = temp1 * current_mat;
+      total_bit = 2;
+    }
+  }
+  return total_mat;
+}
+
+void del_1q_sequence(std::vector<mlir::quantum::ValueSemanticsInstOp> &run,std::vector<mlir::quantum::ValueSemanticsInstOp> &deadOps){
    /*
   run: the collection of single-qubit quantum gate blocks
   deadOps: the collection of gates to be deleted
@@ -571,22 +702,22 @@ void del_1q_sequence(BlockCollectionState &state,std::vector<mlir::quantum::Valu
   // calculate the matrix form of the single-qubit quantum gate block
   std::vector<std::string> basis_names = {};
 
-  if(state.basis.size() > 0){
+  if(basic_gateset.size() > 0){
     basis_names.clear();
-    if(state.basis.find("rz") != state.basis.end() && state.basis.find("ry") != state.basis.end()){
+    if(basic_gateset.find("rz") != basic_gateset.end() && basic_gateset.find("ry") != basic_gateset.end()){
         basis_names.emplace_back("ZYZ");
     }
-    if(state.basis.find("rx") != state.basis.end() && state.basis.find("ry") != state.basis.end()){
+    if(basic_gateset.find("rx") != basic_gateset.end() && basic_gateset.find("ry") != basic_gateset.end()){
         basis_names.emplace_back("XYX");
     }
-    if(state.basis.find("rz") != state.basis.end() && state.basis.find("rx") != state.basis.end()){
+    if(basic_gateset.find("rz") != basic_gateset.end() && basic_gateset.find("rx") != basic_gateset.end()){
         basis_names.emplace_back("ZXZ");
         basis_names.emplace_back("XZX");
     }
-    if(state.basis.find("sx") != state.basis.end() && state.basis.find("x") != state.basis.end()){
+    if(basic_gateset.find("sx") != basic_gateset.end() && basic_gateset.find("x") != basic_gateset.end()){
         basis_names.emplace_back("ZSXX");
     }
-    if(state.basis.find("rz") != state.basis.end() && state.basis.find("sx") != state.basis.end()){
+    if(basic_gateset.find("rz") != basic_gateset.end() && basic_gateset.find("sx") != basic_gateset.end()){
         basis_names.emplace_back("ZSX");
     }
   }
@@ -596,12 +727,7 @@ void del_1q_sequence(BlockCollectionState &state,std::vector<mlir::quantum::Valu
       auto basis = qllvm::utils::euler_Basis_FromStr(basis_names[i]);
       target_basis_set.emplace_back(basis);
   }
-  const auto key = state.basisKey + oneQubitMatrixKey(test_matrix);
-  std::vector<qllvm::utils::qop_t> simplified_seq;
-  if (!cache.find(key, simplified_seq)) {
-    simplified_seq = qllvm::utils::leastcost_basis(test_matrix,target_basis_set);
-    if (test_matrix.allFinite()) cache.insert(key, simplified_seq);
-  }
+  auto simplified_seq = qllvm::utils::leastcost_basis(test_matrix,target_basis_set);
   auto last = run.back();
   auto first = run.front();
     // create the quantum gate according to the generated sequence
@@ -659,14 +785,174 @@ void del_1q_sequence(BlockCollectionState &state,std::vector<mlir::quantum::Valu
   }
 }
 
+std::vector<mlir::quantum::ValueSemanticsInstOp> find_first_last(std::vector<mlir::quantum::ValueSemanticsInstOp> &blocks,
+std::vector<std::pair<std::string, int64_t>> &index,int i){
+  std::pair<std::string, int64_t> index_1q;
+  std::vector<std::pair<std::string, int64_t>> current_index;
+  std::vector<mlir::quantum::ValueSemanticsInstOp> op_to_use;
+  std::vector<mlir::quantum::ValueSemanticsInstOp> block;
+  block = blocks;
+  bool Positive;
+  if(i == 1){
+    reverse(block.begin(),block.end());
+  }
+
+  index.clear();
+  mlir::quantum::ValueSemanticsInstOp op = block.front();
+  op_to_use.emplace_back(op);
+
+  if(op.getNumResults() == 2){
+    auto number = op.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+    current_index = hashTableindex[number];
+    Positive = qllvm::matrix::ForwardOrReverse(current_index,qbit_vect);
+    if(Positive){
+      index = current_index;
+    }else{
+      index.emplace_back(current_index.back());
+      index.emplace_back(current_index.front());
+    }
+    return op_to_use;
+  }else{
+    index_1q = OP::getbit_from_valueSemanticsInstOp(op);
+    index.emplace_back(index_1q);
+  }
+
+  for(auto &elem : block){
+    // one single-qubit quantum gate, one two-qubit quantum gate, first store the single-qubit quantum gate, then store the two-qubit quantum gate
+    if(elem.getNumResults() == 2){
+      auto number = elem.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+      current_index = hashTableindex[number];
+      index.clear();
+      Positive = qllvm::matrix::ForwardOrReverse(current_index,qbit_vect);
+      if(Positive){
+        index = current_index;
+      }else{
+        index.emplace_back(current_index.back());
+        index.emplace_back(current_index.front());
+      }
+      op_to_use.emplace_back(elem);
+      break;
+    }else{
+      // two single-qubit gates, store in first in order
+      index_1q = OP::getbit_from_valueSemanticsInstOp(elem);
+      if(index_1q != index.front()){
+        index.emplace_back(index_1q);
+        Positive = qllvm::matrix::ForwardOrReverse(index,qbit_vect);
+        if(Positive){
+          op_to_use.emplace_back(elem);
+        }else{
+          index.pop_back();
+          index.insert(index.begin(),index_1q);
+          op_to_use.insert(op_to_use.begin(),elem);
+        }
+        break;
+      }
+    }
+  }
+  return op_to_use;
+}
+
+void find_input_param(std::vector<mlir::quantum::ValueSemanticsInstOp> &first,
+std::vector<std::pair<std::string, int64_t>> &index_front,mlir::Value &inputQubit0,mlir::Value &inputQubit1){
+  // find the input parameters of the block
+  std::vector<std::pair<std::string, int64_t>> index_of_2q;
+  std::pair<std::string, int64_t> index_of_1q1;
+  std::pair<std::string, int64_t> index_of_1q2;
+  auto first_1op = &first.front();
+  auto first_2op = &first.back();
+  auto number = (first.front()).getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+  auto number2 = (first.back()).getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+  
+  if(first.size() == 1){
+    index_of_2q = hashTableindex[number];
+    if(index_of_2q == index_front){
+      inputQubit0 = first_1op->getOperand(0);
+      inputQubit1 = first_1op->getOperand(1);
+    }else{
+      inputQubit0 = first_1op->getOperand(1);
+      inputQubit1 = first_1op->getOperand(0);
+    }
+  }else{
+    if(first.front().getNumResults() == 1 && first.back().getNumResults() == 1){
+      index_of_1q1 = OP::getbit_from_valueSemanticsInstOp(first.front());
+      index_of_1q2 = OP::getbit_from_valueSemanticsInstOp(first.back());
+      inputQubit0 = first_1op->getOperand(0);
+      inputQubit1 = first_2op->getOperand(0);
+    }else{
+      auto first_op = first.front();
+      index_of_1q1 = (hashTableindex[number]).front();
+      index_of_2q = hashTableindex[number2];
+      if(index_of_2q == index_front){
+        if(index_of_1q1 == index_front.front()){
+          inputQubit0 = first_1op->getOperand(0);
+          inputQubit1 = first_2op->getOperand(1);
+        }else{
+          inputQubit0 = first_2op->getOperand(0);
+          inputQubit1 = first_1op->getOperand(0);
+        }  
+      }else{
+        if(index_of_1q1 == index_front.front()){
+          inputQubit0 = first_1op->getOperand(0);
+          inputQubit1 = first_2op->getOperand(0);
+        }else{
+          inputQubit0 = first_2op->getOperand(1);
+          inputQubit1 = first_1op->getOperand(0);
+        }
+      }
+      
+    }
+  }
+}
+
+
+// sort the two gates according to the output qubits
+void find_op(std::vector<mlir::quantum::ValueSemanticsInstOp> &lasts,std::vector<std::pair<std::string, int64_t>> &index_back,
+mlir::quantum::ValueSemanticsInstOp &last0,mlir::quantum::ValueSemanticsInstOp &last1){
+  std::vector<mlir::quantum::ValueSemanticsInstOp> last;
+  last = lasts;
+  
+  auto last_1op = last.front();
+  auto last_2op = last.back();
+
+  auto number1 = last_1op.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+  auto number2 = last_2op.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+
+  if(last.size() == 1){
+    last0 = last_1op;
+    last1 = last_1op;
+    return;
+  }else if(last.front().getNumResults() == 1 && last.back().getNumResults() == 1){
+    last0 = last_1op;
+    last1 = last_2op;
+    return;
+  }else{
+    auto index_of_1q = (hashTableindex[number1]).front();
+    auto index_of_2q = hashTableindex[number2];
+    auto Positive = qllvm::matrix::ForwardOrReverse(index_of_2q,qbit_vect);
+    if(!Positive){
+      if(index_of_1q == index_back.back()){
+        last0 = last_2op;
+        last1 = last_1op;
+      }else{
+        last0 = last_1op;
+        last1 = last_2op;
+      }
+    }else{
+      if(index_of_1q == index_back.front()){
+        last0 = last_1op;
+        last1 = last_2op;
+      }else{
+        last0 = last_2op;
+        last1 = last_1op;
+      }      
+    }
+  }
+}
+
+// create a new quantum gate
 void creat_new_gate(mlir::quantum::ValueSemanticsInstOp &op, mlir::Value inputQubit0,mlir::Value inputQubit1,
 mlir::Type qubit_type,std::vector<qllvm::kak::TMP_OP> &tmp,mlir::Value &outputQubit0,
 mlir::Value &outputQubit1,std::vector<std::pair<std::string, int64_t>> index_front){
-  if (tmp.empty()) {
-    outputQubit0 = inputQubit0;
-    outputQubit1 = inputQubit1;
-    return;
-  }
   mlir::quantum::ValueSemanticsInstOp op_new;
   mlir::quantum::ValueSemanticsInstOp new_gate;
   std::vector<mlir::quantum::ValueSemanticsInstOp> lasts;
@@ -755,168 +1041,175 @@ mlir::Value &outputQubit1,std::vector<std::pair<std::string, int64_t>> index_fro
     op_new = new_gate;
   }
 
-  // The construction loop already tracks the latest SSA value on each
-  // local wire, including reversed two-qubit operands. Returning these avoids
-  // tracing the newly synthesized outputs through the entire preceding circuit.
-  outputQubit0 = inputQubit_0index;
-  outputQubit1 = inputQubit_1index;
+  auto last = find_first_last(lasts,index_front,1);
+  if(last.size() == 1){
+    if(tmp.back().indexs.front() < tmp.back().indexs.back()){
+      outputQubit0 = last.front().getResult(0);
+      outputQubit1 = last.front().getResult(1);
+    }else{
+      outputQubit0 = last.front().getResult(1);
+      outputQubit1 = last.front().getResult(0);
+    }
+  }else{
+    if(last.front().getNumResults() == 1 && last.back().getNumResults() == 1){
+      outputQubit0 = last.front().getResult(0);
+      outputQubit1 = last.back().getResult(0);
+    }else{
+      auto index_new = OP::getbit_from_muti_valueSemanticsInstOp(last.back());
+      auto reacreate_index = OP::getbit_from_valueSemanticsInstOp(last.front());
+      if(reacreate_index == index_front.front() && index_new.back() == index_front.back()){
+        outputQubit0 = last.front().getResult(0);
+        outputQubit1 = last.back().getResult(1);
+      }else if(reacreate_index == index_front.front() && index_new.front() == index_front.back()){
+        outputQubit0 = last.front().getResult(0);
+        outputQubit1 = last.back().getResult(0);
+      }else if(reacreate_index == index_front.back() && index_new.front() == index_front.front()){
+        outputQubit0 = last.back().getResult(0);
+        outputQubit1 = last.front().getResult(0);
+      }else if(reacreate_index == index_front.back() && index_new.back() == index_front.front()){
+        outputQubit0 = last.back().getResult(1);
+        outputQubit1 = last.front().getResult(0);
+      }
+    }
+  }
   return;
 }
 
 // kak decompose the u3 gate
-// Modified 2026-11-19: repeated circuit blocks often have exactly the same
-// local unitary. Cache only bit-identical matrices within one pass/basis; no
-// rounding, approximate matching, or cached SSA handles are involved.
-using SynthesisCache = synthesis::Memo<qllvm::kak::KAK::SynthesisResult>;
-static std::string exactMatrixKey(const Eigen::MatrixXcd &matrix) {
-  std::string key;
-  key.reserve(32 * sizeof(double));
-  for (int row = 0; row < 4; ++row)
-    for (int col = 0; col < 4; ++col) {
-      double real = matrix(row, col).real(), imag = matrix(row, col).imag();
-      key.append(reinterpret_cast<const char *>(&real), sizeof(real));
-      key.append(reinterpret_cast<const char *>(&imag), sizeof(imag));
-    }
-  return key;
-}
-// Modified 2026-11-22: resynthesize only a closed, straight-line SSA region.
-// Every external use must be a final wire output after the insertion point.
-// In particular, measurements and resets cannot become hidden interior uses.
-void kak_decompose_u3(BlockCollectionState &state,std::vector<mlir::quantum::ValueSemanticsInstOp> &candidate,
-                     std::vector<mlir::quantum::ValueSemanticsInstOp> &deadOps,
-                     SynthesisCache &synthesisCache) {
-  if (candidate.size() <= 1) return;
-  auto block = candidate;
-  auto *parent = block.front()->getBlock();
-  llvm::DenseSet<mlir::Operation *> members;
-  using Wire = std::pair<std::string, int64_t>;
-  std::vector<Wire> support;
-  for (auto op : block) {
-    if (op->getBlock() != parent || op.name() == "mz" || op.name() == "reset" ||
-        op->getParentOfType<mlir::quantum::CtrlURegion>() ||
-        state.selected.count(op.getOperation()) || !members.insert(op.getOperation()).second)
-      return;
-    for (const auto &wire : blockWires(state, op))
-      if (std::find(support.begin(), support.end(), wire) == support.end())
-        support.push_back(wire);
+void kak_decompose_u3(std::vector<mlir::quantum::ValueSemanticsInstOp> &block,std::vector<mlir::quantum::ValueSemanticsInstOp> &deadOps){
+  if(block.size() <= 1){
+    return;
   }
-  if (support.size() != 2) return;
-  std::sort(support.begin(), support.end());
-  std::sort(block.begin(), block.end(), [](auto a, auto b) {
-    return a->isBeforeInBlock(b.getOperation());
-  });
-  mlir::Value inputs[2], outputs[2];
-  Eigen::MatrixXcd current = Eigen::Matrix4cd::Identity();
-  int oldTwoQubit = 0;
-  DepthTransfer oldDepth;
-  bool nativeOld = !state.basis.empty();
-  for (auto op : block) {
-    auto wires = blockWires(state, op);
-    if (wires.size() != op.getNumResults() || wires.empty() || wires.size() > 2)
-      return;
-    std::vector<size_t> axes;
-    for (size_t j = 0; j < wires.size(); ++j) {
-      size_t axis = std::distance(support.begin(),
-                                std::find(support.begin(), support.end(), wires[j]));
-      auto operand = op.getOperand(j);
-      if (!inputs[axis]) {
-        // A hidden interior producer or an interleaved wire operation makes
-        // this collection unsuitable for a single unitary replacement.
-        if (members.count(operand.getDefiningOp())) return;
-        inputs[axis] = operand;
-      } else if (outputs[axis] != operand) {
-        return;
+  Eigen::MatrixXcd current_matrix;
+  current_matrix = totalMat(block);
+  if (current_matrix.rows() != 4 || current_matrix.cols() != 4)
+    return;
+
+  std::vector<mlir::quantum::ValueSemanticsInstOp> first;
+  std::vector<mlir::quantum::ValueSemanticsInstOp> last;
+  std::vector<std::pair<std::string, int64_t>> index_front;
+  std::vector<std::pair<std::string, int64_t>> index_back;
+  mlir::Value inputQubit0;
+  mlir::Value inputQubit1;
+  first = find_first_last(block,index_front,0);
+  last = find_first_last(block,index_back,1);
+
+  std::vector<size_t> index;
+  index.emplace_back(0);
+  index.emplace_back(1);
+  auto k = qllvm::kak::KAK();
+  if (!k.referenceUnitary(current_matrix).has_value())
+    return;
+
+  std::vector<qllvm::kak::TMP_OP> tmp = k.expand(current_matrix, index,basic_gateset);
+
+  if(tmp.size() == 0){
+    return;
+  }
+
+  if (tmp.size() >= block.size())
+    return;
+
+  Eigen::MatrixXcd synth_mat = totalMatFromKakTmp(tmp);
+  if (synth_mat.rows() != 4 || synth_mat.cols() != 4)
+    return;
+  if (!equivalentUpToGlobalPhase(current_matrix, synth_mat))
+    return;
+
+  {
+    auto first0 = first.front();
+    auto first1 = first.back();
+    find_op(first,index_front,first0,first1);
+    mlir::quantum::ValueSemanticsInstOp last0 = last.front();
+    mlir::quantum::ValueSemanticsInstOp last1 = last.back();
+    find_op(last,index_back,last0,last1);
+    mlir::Type qubit_type = first0.getOperand(0).getType();
+    mlir::Value outputQubit0;
+    mlir::Value outputQubit1;
+
+
+    find_input_param(first,index_front,inputQubit0,inputQubit1);
+    auto loc1 = last0.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+    auto loc2 = last1.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+    if(loc1 < loc2){
+      creat_new_gate(last0,inputQubit0,inputQubit1,qubit_type,tmp,outputQubit0,outputQubit1,index_front);
+    }else{
+      creat_new_gate(last1,inputQubit0,inputQubit1,qubit_type,tmp,outputQubit0,outputQubit1,index_front);
+    }
+    
+    if(last.size() == 1){
+      auto number1 = (last.front()).getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+      auto index_last = hashTableindex[number1];
+      if(index_last == index_back){
+        last0.getResult(0).replaceAllUsesWith(outputQubit0); 
+        last0.getResult(1).replaceAllUsesWith(outputQubit1); 
+      }else{
+        last0.getResult(0).replaceAllUsesWith(outputQubit1); 
+        last0.getResult(1).replaceAllUsesWith(outputQubit0); 
       }
-      outputs[axis] = op.getResult(j);
-      axes.push_back(axis);
-    }
-    auto local = matrix::getGateMat(op, 0);
-    current = matrix::embedLocalUnitary(local, axes, 2) * current;
-    oldDepth.append(axes);
-    nativeOld &= state.basis.count(op.name().str()) != 0;
-    oldTwoQubit += wires.size() == 2;
-  }
-  auto anchor = block.back();
-  for (auto op : block) {
-    auto wires = blockWires(state, op);
-    for (size_t j = 0; j < wires.size(); ++j) {
-      size_t axis = std::distance(support.begin(),
-                                std::find(support.begin(), support.end(), wires[j]));
-      for (auto *user : op.getResult(j).getUsers()) {
-        if (members.count(user)) continue;
-        if (op.getResult(j) != outputs[axis] || user->getBlock() != parent ||
-            !anchor->isBeforeInBlock(user)) return;
+    }else if(last.size() == 2){
+      if(last0.getNumResults() == 1 && last1.getNumResults() == 1){
+        last0.getResult(0).replaceAllUsesWith(outputQubit0); 
+        last1.getResult(0).replaceAllUsesWith(outputQubit1); 
+      }else{
+        auto number2 = (last.back()).getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("location")).getInt();
+        auto index_last = hashTableindex[number2];
+
+        if(index_last == index_back){
+          if(last0.getNumResults() == 2){
+            last0.getResult(0).replaceAllUsesWith(outputQubit0); 
+            last1.getResult(0).replaceAllUsesWith(outputQubit1); 
+          }else{
+            last0.getResult(0).replaceAllUsesWith(outputQubit0); 
+            last1.getResult(1).replaceAllUsesWith(outputQubit1);
+          }
+        }else {
+          if(last0.getNumResults() == 2){
+            last0.getResult(1).replaceAllUsesWith(outputQubit0); 
+            last1.getResult(0).replaceAllUsesWith(outputQubit1); 
+          }else{
+            last0.getResult(0).replaceAllUsesWith(outputQubit0); 
+            last1.getResult(0).replaceAllUsesWith(outputQubit1);
+          }
+        }
       }
     }
-  }
-  const auto key = state.basisKey + exactMatrixKey(current);
-  qllvm::kak::KAK::SynthesisResult result;
-  if (!synthesisCache.find(key, result)) {
-    result = qllvm::kak::KAK().expand(current, {0, 1}, state.basis);
-    synthesisCache.insert(key, result);
-  }
-  if (!result) return;
-  auto &gates = *result;
-  int newTwoQubit = 0;
-  DepthTransfer newDepth;
-  bool nativeNew = !state.basis.empty();
-  for (const auto &gate : gates) {
-    newTwoQubit += gate.indexs.size() == 2;
-    std::vector<size_t> axes(gate.indexs.begin(), gate.indexs.end());
-    newDepth.append(axes);
-    nativeNew &= state.basis.count(gate.name) != 0;
-  }
-  // Preserve the entangler/total-gate priorities. For equal native counts,
-  // accept only a depth improvement valid for EVERY pair of input times,
-  // rather than assuming both wires reach this block simultaneously.
-  const bool depthBetter = nativeOld && nativeNew && gates.size() == block.size() &&
-                           newDepth.strictlyDominates(oldDepth);
-  const bool accept = newTwoQubit < oldTwoQubit ||
-      (newTwoQubit == oldTwoQubit && (gates.size() < block.size() || depthBetter));
-  if (oldTwoQubit >= 2 && synthesis::allowDiagnostic())
-    llvm::errs() << "kak block=" << block.size() << " tmp=" << gates.size()
-                 << " old2=" << oldTwoQubit << " new2=" << newTwoQubit
-                 << " accept=" << accept << "\n";
-  if (!accept) return;
-  mlir::Value replacement0, replacement1;
-  creat_new_gate(anchor, inputs[0], inputs[1], inputs[0].getType(), gates,
-                 replacement0, replacement1, support);
-  outputs[0].replaceAllUsesWith(replacement0);
-  outputs[1].replaceAllUsesWith(replacement1);
-  for (auto op : block) {
-    state.selected.insert(op.getOperation());
-    deadOps.push_back(op);
+  
+    for (auto &op_to_delete : block) {
+      deadOps.emplace_back(op_to_delete);
+    }
+    for(auto &elem: block){
+      mlir::OpBuilder rewriter(elem);
+      elem.getOperation()->setAttr(llvm::StringRef("selected"),mlir::IntegerAttr::get(rewriter.getI32Type(), 1));
+    }
   }
 }
 
 void ConsolidateBlocks::runOnOperation() {
-  BlockCollectionState state(basic_gate);
+  synthesis::AttachPersistentCache synthesisCache;
+  gGateMatByLocation.clear();
   int counts =0;
 
+  basic_gateset = basic_gate;
+  qbit_vect.clear();
+  hashTableindex.clear();
 
+  mlir::IntegerType i32 = mlir::IntegerType::get(&getContext(), 32);
+  mlir::IntegerAttr attrSelected0 = mlir::IntegerAttr::get(i32, 0);
+  mlir::IntegerAttr attrSelected1 = mlir::IntegerAttr::get(i32, 1);
+  mlir::IntegerAttr attrOnebit0 = mlir::IntegerAttr::get(i32, 0);
+  mlir::IntegerAttr attrOnebit1 = mlir::IntegerAttr::get(i32, 1);
   getOperation().walk([&](mlir::quantum::QallocOp op) {
-    state.registers.emplace(op.name().str(),counts++);
+    qbit_vect.emplace(op.name().str(),counts++);
   });
-
-  std::vector<std::pair<std::string, int64_t>> idex_two;
-  std::pair<std::string, int64_t> idex_one;
+  
   int loc = 0;
-  {
-    OP::QuantumWireResolver wires;
-    getOperation().walk([&](mlir::quantum::ValueSemanticsInstOp op) {
-      idex_two.clear();
-      state.order[op.getOperation()] = loc;
-
-      if(op.getNumResults() == 1){
-        idex_one = wires.resolve(op.qubits()[0]);
-        idex_two.emplace_back(idex_one);
-      }else if(op.getNumResults() == 2){
-        for (auto value : op.qubits()) idex_two.push_back(wires.resolve(value));
-      }
-      state.wires[op.getOperation()] = idex_two;
-      loc++;
-    });
-  } // No cached SSA values survive into block resynthesis.
+  getOperation().walk([&](mlir::quantum::ValueSemanticsInstOp op) {
+    op.getOperation()->setAttr(llvm::StringRef("selected"), attrSelected0);
+    op.getOperation()->setAttr(llvm::StringRef("onebit"), attrOnebit0);
+    op.getOperation()->setAttr(llvm::StringRef("location"), mlir::IntegerAttr::get(i32, loc++));
+  });
+  qllvm::OP::fillQubitIndexTable(getOperation(), hashTableindex);
 
   std::vector<std::vector<mlir::quantum::ValueSemanticsInstOp>> blocks;
   std::vector<std::vector<mlir::quantum::ValueSemanticsInstOp>> runs;
@@ -938,121 +1231,48 @@ void ConsolidateBlocks::runOnOperation() {
     }
   }
 
-  llvm::DenseSet<mlir::Operation *> visitedSingles;
   getOperation().walk([&](mlir::quantum::ValueSemanticsInstOp op) {
-    if(op.getNumResults() == 1 && !visitedSingles.count(op.getOperation()) && op.name() != "reset" && op.name() != "mz" &&
-       !op->getParentOfType<mlir::quantum::CtrlURegion>()){
-      visitedSingles.insert(op.getOperation());
+    int onebit = op.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("onebit")).getInt();
+    if(op.getNumResults() == 1 && onebit == 0){
+      op.getOperation()->setAttr(llvm::StringRef("onebit"), attrOnebit1);
       current_run.clear();
       current_run.emplace_back(op);
-      find_runs(current_run,op,0,&visitedSingles);
-      find_runs(current_run,op,1,&visitedSingles);
+      find_runs(current_run,op,0);
+      find_runs(current_run,op,1);
       runs.emplace_back(current_run);
-    }
+    } 
   });
 
-  visitedSingles.clear();
+  getOperation().walk([&](mlir::quantum::ValueSemanticsInstOp op) {
+    op.getOperation()->setAttr(llvm::StringRef("onebit"), attrOnebit0);
+  });
 
   getOperation().walk([&](mlir::quantum::ValueSemanticsInstOp op) {
-    int selected = state.selected.count(op.getOperation());
-    if(op.getNumResults() == 2 && selected == 0 &&
-       !op->getParentOfType<mlir::quantum::CtrlURegion>()){
-      state.selected.insert(op.getOperation());
+    int selected = op.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("selected")).getInt();
+    if(op.getNumResults() == 2 && selected == 0){
+      op.getOperation()->setAttr(llvm::StringRef("selected"), attrSelected1);
       std::vector<mlir::quantum::ValueSemanticsInstOp> sideop;
       current_block.clear();
       current_block.emplace_back(op);
       sideop.emplace_back(op);
-      // This collection phase has not changed SSA wiring since the lookup
-      // table above was built; avoid tracing every wire back to its allocation.
-      total_index = blockWires(state, op);
-      find_blocks(state,current_block,op,total_index,sideop,0);
+      total_index = OP::getbit_from_muti_valueSemanticsInstOp(op);
+      find_blocks(current_block,op,total_index,sideop,0);
       sideop.clear();
       sideop.emplace_back(op);
-      find_blocks(state,current_block,op,total_index,sideop,1);
+      find_blocks(current_block,op,total_index,sideop,1);
       blocks.emplace_back(current_block);
-    }
+    }  
   });
 
 
-  state.selected.clear();
+  getOperation().walk([&](mlir::quantum::ValueSemanticsInstOp op) {
+    op.getOperation()->setAttr(llvm::StringRef("selected"), attrSelected0);
+  });
 
   deadOps.clear();
-  SynthesisCache localSynthesisCache;
-  auto &synthesisCache = synthesis::currentCache ? synthesis::currentCache->matrices2q : localSynthesisCache;
-  for(auto &elem:blocks){
-    kak_decompose_u3(state,elem,deadOps,synthesisCache);
+  for (auto &elem : blocks) {
+    kak_decompose_u3(elem, deadOps);
   }
-
-  // The SSA block walk stops when a single-qubit gate sits on the other
-  // wire of a CX. Collect each qubit pair in program order instead, skipping
-  // gates that do not touch the pair and stopping at a gate that shares only
-  // one of its qubits. Resynthesis still refuses to add entanglers.
-  // Modified 2026-11-21: membership is queried once for every remaining gate.
-  llvm::DenseSet<mlir::Operation *> deleted;
-  for (auto op : deadOps) deleted.insert(op.getOperation());
-  std::vector<mlir::quantum::ValueSemanticsInstOp> ordered;
-  getOperation().walk([&](mlir::quantum::ValueSemanticsInstOp op) {
-    // Keep nonunitary/controlled gates in the wire index as boundaries.
-    // Omitting them can create a long candidate that the SSA-closure guard
-    // must reject in full, losing valid segments on either side.
-    if (!state.order.count(op.getOperation()) || state.selected.count(op.getOperation())) return;
-    if (deleted.count(op.getOperation())) return;
-    ordered.emplace_back(op);
-  });
-  // walk order matches the original monotonically assigned locations;
-  // no attribute writes or subsequent sorting are needed.
-  // Index each wire once. Walking the merge of the two support lists visits
-  // exactly the same relevant gates as the old full suffix scan, in order,
-  // without repeatedly traversing disjoint wires. Preserve taken-gate handling
-  // and the first gate that touches the pair but also another wire.
-  using Wire = std::pair<std::string, int64_t>;
-  std::map<Wire, std::vector<size_t>> positions;
-  for (size_t i = 0; i < ordered.size(); ++i) {
-    const auto &wires = state.wires.find(ordered[i].getOperation())->second;
-    for (const auto &wire : wires) positions[wire].push_back(i);
-  }
-  std::vector<char> taken(ordered.size(), 0);
-  for (size_t i = 0; i < ordered.size(); ++i) {
-    if (taken[i] || ordered[i].getNumResults() != 2 ||
-        ordered[i]->getParentOfType<mlir::quantum::CtrlURegion>()) continue;
-    auto pair = state.wires.find(ordered[i].getOperation())->second;
-    if (pair.size() != 2) continue;
-    std::vector<mlir::quantum::ValueSemanticsInstOp> pairBlock;
-    const auto &firstPositions = positions.at(pair[0]);
-    const auto &secondPositions = positions.at(pair[1]);
-    auto first = std::lower_bound(firstPositions.begin(), firstPositions.end(), i);
-    auto second = std::lower_bound(secondPositions.begin(), secondPositions.end(), i);
-    while (first != firstPositions.end() || second != secondPositions.end()) {
-      const size_t nextFirst = first == firstPositions.end() ? ordered.size() : *first;
-      const size_t nextSecond = second == secondPositions.end() ? ordered.size() : *second;
-      const size_t j = std::min(nextFirst, nextSecond);
-      if (nextFirst == j) ++first;
-      if (nextSecond == j) ++second;
-      if (taken[j] || ordered[j]->getBlock() != ordered[i]->getBlock() ||
-          ordered[j].name() == "mz" || ordered[j].name() == "reset" ||
-          ordered[j]->getParentOfType<mlir::quantum::CtrlURegion>()) break;
-      auto qs = state.wires.find(ordered[j].getOperation())->second;
-      bool touches = false, outside = false;
-      for (const auto &qubit : qs) {
-        if (qubit == pair[0] || qubit == pair[1]) touches = true;
-        else outside = true;
-      }
-      if (touches && outside) break;
-      if (!touches) continue;
-      pairBlock.emplace_back(ordered[j]);
-      taken[j] = 1;
-    }
-    int entanglers = 0;
-    for (auto gate : pairBlock)
-      if (gate.getNumResults() == 2) ++entanglers;
-    if (entanglers >= 2) {
-      if (synthesis::allowDiagnostic())
-        llvm::errs() << "pair n=" << pairBlock.size() << " e=" << entanglers << "\n";
-      kak_decompose_u3(state,pairBlock, deadOps, synthesisCache);
-    }
-  }
-  OneQubitSynthesisCache localOneQubitCache;
-  auto &oneQubitCache = synthesis::currentCache ? synthesis::currentCache->matrices1q : localOneQubitCache;
   int selected = 0;
   int stop = 0;
   for(auto &run: runs){
@@ -1062,19 +1282,18 @@ void ConsolidateBlocks::runOnOperation() {
       continue;
     }
     for(auto &op: run){
-       selected = state.selected.count(op.getOperation());
+       selected = op.getOperation()->getAttrOfType<mlir::IntegerAttr>(llvm::StringRef("selected")).getInt();
        if(selected){
         stop = 1;
         break;
        }
     }
     if(stop == 0){
-      del_1q_sequence(state,run,deadOps,oneQubitCache);
+      del_1q_sequence(run,deadOps);
     }
   }
   for(auto &op : deadOps){
     op->dropAllUses();
-    optimization::markChanged();
     op.erase();
   }
 

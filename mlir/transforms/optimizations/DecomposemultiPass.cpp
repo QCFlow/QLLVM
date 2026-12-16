@@ -1803,7 +1803,7 @@ void decompose_c3sqrtx_gate(mlir::quantum::ValueSemanticsInstOp &op,std::vector<
                       op.getLoc(), llvm::makeArrayRef({qubit_type,qubit_type}),
                       "cu1", llvm::makeArrayRef({inputQubit_1,inputQubit_3}),
                       llvm::makeArrayRef({theta_PI_8}));
-  inputQubit_0 = new_inst_10.getResult(0);
+  inputQubit_1 = new_inst_10.getResult(0);
   inputQubit_3 = new_inst_10.getResult(1);
    // h d;
   auto new_inst_11 = rewriter.create<mlir::quantum::ValueSemanticsInstOp>(
@@ -1816,7 +1816,7 @@ void decompose_c3sqrtx_gate(mlir::quantum::ValueSemanticsInstOp &op,std::vector<
                       op.getLoc(), llvm::makeArrayRef({qubit_type,qubit_type}),
                       "cx", llvm::makeArrayRef({inputQubit_1,inputQubit_2}),
                       llvm::None);
-  inputQubit_2 = new_inst_12.getResult(0);
+  inputQubit_1 = new_inst_12.getResult(0);
   inputQubit_2 = new_inst_12.getResult(1);
    //  h d; cu1(-pi/8) c,d; h d;
 
@@ -3488,7 +3488,7 @@ void DecomposemultiPass::runOnOperation() {
       decompose_cy_gate(op,deadOps);
     }else if(inst_name == "cu3" && op.getOperands().size() == 5){
       decompose_cu3_gate(op,deadOps);
-    }else if((inst_name == "cu1" || inst_name == "cp") && op.getOperands().size() == 3){
+    }else if(inst_name == "cu1" && op.getOperands().size() == 3){
       // std::cout << "decompose_cu1_gate: " << inst_name << std::endl;
       decompose_cu1_gate(op,deadOps);
     }else if(inst_name == "cu" && op.getOperands().size() == 6){

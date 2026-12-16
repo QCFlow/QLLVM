@@ -23,6 +23,9 @@
 #include "mlir/Transforms/Passes.h"
 #include "Quantum/QuantumOps.h"
 #include "llvm/ADT/DenseMap.h"
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 using namespace mlir;
 namespace qllvm {
@@ -40,5 +43,9 @@ namespace OP{
   std::pair<std::string, int64_t>  getbit_from_valueSemanticsInstOp(mlir::quantum::ValueSemanticsInstOp op);
   std::vector<std::pair<std::string, int64_t> > getbit_from_muti_valueSemanticsInstOp(mlir::quantum::ValueSemanticsInstOp op);
   double tryGetConstAngle(mlir::Value theta_var);
+  void fillQubitIndexTable(
+      mlir::Operation *root,
+      std::unordered_map<int, std::vector<std::pair<std::string, int64_t>>>
+          &table);
 }//namespace OP
 } // namespace qllvm

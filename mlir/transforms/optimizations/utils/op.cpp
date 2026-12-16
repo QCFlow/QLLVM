@@ -151,5 +151,35 @@ double tryGetConstAngle(mlir::Value theta_var){
     throw std::runtime_error("Unsupported symbolic or runtime gate angle");
 }
 
+void fillQubitIndexTable(
+    mlir::Operation *root,
+    std::unordered_map<int, std::vector<std::pair<std::string, int64_t>>>
+        &table) {
+  table.clear();
+  std::unordered_map<const void *, std::pair<std::string, int64_t>> qubitOf;
+  root->walk([&](mlir::quantum::ExtractQubitOp ex) {
+    qubitOf[ex.qbit().getAsOpaquePointer()] =
+        getbit_from_extractQubitOp(ex);
+  });
+  int loc = 0;
+  root->walk([&](mlir::quantum::ValueSemanticsInstOp op) {
+    std::vector<std::pair<std::string, int64_t>> bits;
+    const int nq = op.getNumResults();
+    for (int i = 0; i < nq; ++i) {
+      mlir::Value v = op.getOperand(i);
+      auto it = qubitOf.find(v.getAsOpaquePointer());
+      if (it != qubitOf.end()) {
+        bits.push_back(it->second);
+      } else if (nq == 1) {
+        bits.push_back(getbit_from_valueSemanticsInstOp(op));
+      } else {
+        bits.push_back(getbit_from_muti_valueSemanticsInstOp(op, i));
+      }
+      qubitOf[op.getResult(i).getAsOpaquePointer()] = bits.back();
+    }
+    table[loc++] = std::move(bits);
+  });
+}
+
 }//namespace OP
 } // namespace qllvm
