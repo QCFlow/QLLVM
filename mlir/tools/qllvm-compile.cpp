@@ -21,6 +21,8 @@
 #include "optimizations/utils/approximation_budget.hpp"
 #include <fstream>
 #include <iomanip>
+#include "backends/lqcloud/LqcloudCalib.hpp"
+#include "qllvm/passes/DeviceNoise.hpp"
 #include "qllvm/passes/SabreOptions.hpp"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -31,6 +33,8 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Pass/PassManager.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 
@@ -92,8 +96,22 @@ static cl::opt<bool> mlir_debug_dialect_conversion(
     cl::desc("Debug the execution of the dialect conversion framework."));
 static cl::opt<std::string> sabre_coupling_map(
     "sabre-coupling-map",
-    cl::desc("SABRE coupling graph: semicolon-separated undirected edges, e.g. '0,1;1,2;2,0'. Requires -emit-backend=qasm-backend."),
-    cl::value_desc("edges"));
+    cl::desc("SABRE coupling graph. 'auto' reads undirected edges from -pulse-calib coupler_metrics. Otherwise semicolon-separated edges, e.g. '0,1;1,2'."),
+    cl::value_desc("auto|edges"));
+static cl::opt<std::string> chip(
+      "chip",
+      cl::desc("LQCloud qpu_name for lqcloud backend (e.g. MQ02, QZ02, QZ01, AGate)."));
+static cl::opt<std::string> PulseCalib(
+    "pulse-calib", cl::desc("Pulse calibration JSON for pulse-backend (qllvm-pulse-calib-v0)."),
+    cl::value_desc("file.json"));
+static cl::opt<std::string> PulseLayout(
+    "pulse-layout",
+    cl::desc("LQCloud logical pulse: comma-separated physical qubit ids per logical 0,1,..."),
+    cl::value_desc("0,6,1,..."));
+static cl::opt<bool> LogicalPulseSchedule(
+    "logical-pulse-schedule",
+    cl::desc("Emit lqcloud-schedule ops in logical qubit indices (use with -pulse-layout)."),
+    cl::init(false));
 
 static cl::opt<double> approximationBudget("approx-budget", cl::desc("Full diamond-distance budget for near-identity deletions"), cl::init(1e-6));
 // Modified November 2026: expose reproducible SABRE search controls.
@@ -104,6 +122,12 @@ static cl::opt<unsigned> sabreSeed("sabre-seed", cl::init(42));
 static cl::opt<int> sabreLayoutTrials("sabre-layout-trials", cl::init(5));
 static cl::opt<int> sabreSwapTrials("sabre-swap-trials", cl::init(5));
 static cl::opt<int> sabreIterations("sabre-iterations", cl::init(3));
+static cl::opt<bool> readoutSubgraph(
+    "readout-subgraph",
+    cl::desc("Restrict SABRE to a connected subgraph with the best readout fidelity. Requires -pulse-calib. Coupling defaults to coupler_metrics in that file."));
+static cl::opt<bool> sabreMapBeforeOpt(
+    "sabre-map-before-opt",
+    cl::desc("Run SABRE layout and routing in MLIR before the optimization passes (used by the -sabre-cpp driver flow)."));
 static cl::opt<bool> exactRotations("exact-rotations", cl::desc("Disable nonzero near-identity deletions"));
 static cl::opt<std::string> approximationReport("approx-report", cl::desc("Write the near-identity deletion budget report as JSON"));
 
@@ -167,20 +191,75 @@ int main(int argc, char** argv) {
     std::unordered_set<std::string> gates = {"rx","ry","rz","h","cx"};
     opts.basicGateSet = gates;
   }
+  if (opts.extraArgs["qpu"] == "lqcloud" || opts.extraArgs["qpu"] == "lqcloud-sequence" ||
+      opts.extraArgs["qpu"] == "lqcloud-submit"){
+    std::unordered_set<std::string> gates = {"rx","ry","rz","h","cz","cx","y","x","z","s","sdg","t"};
+    opts.basicGateSet = gates;
+  }
+  if (opts.emitBackend == "lqcloud-sequence" && opts.extraArgs["qpu"].empty()) {
+    opts.extraArgs["qpu"] = "lqcloud-sequence";
+  }
+  if (opts.emitBackend == "lqcloud-submit" && opts.extraArgs["qpu"].empty()) {
+    opts.extraArgs["qpu"] = "lqcloud-submit";
+  }
+  if (opts.extraArgs["qpu"] == "pulse-backend") {
+    std::unordered_set<std::string> gates = {"rx", "ry", "rz", "h", "cz", "x", "y", "z", "cnot"};
+    opts.basicGateSet = gates;
+  }
+  if (opts.emitBackend == "pulse-backend" && opts.extraArgs["qpu"].empty()) {
+    opts.extraArgs["qpu"] = "pulse-backend";
+  }
 
-  if (!sabre_coupling_map.getValue().empty()) {
+  const bool couplingFromCalib =
+      sabre_coupling_map.getValue().empty() || sabre_coupling_map == "auto";
+  const bool wantSabre =
+      !sabre_coupling_map.getValue().empty() || readoutSubgraph;
+  if (wantSabre) {
     qllvm::sabre::SabreOptions sabreOpts;
-    std::string s = sabre_coupling_map.getValue();
-    for (size_t i = 0; i < s.size(); ) {
-      size_t sep = s.find(';', i);
-      std::string pair = (sep == std::string::npos) ? s.substr(i) : s.substr(i, sep - i);
-      size_t c = pair.find(',');
-      if (c != std::string::npos) {
-        int a = std::stoi(pair.substr(0, c));
-        int b = std::stoi(pair.substr(c + 1));
-        sabreOpts.couplingEdges.push_back({a, b});
+    qllvm::LqcloudCalib calib;
+    // A supplied calibration also provides two-qubit error weights for
+    // noise-aware placement, even when the coupling graph comes from an
+    // explicit edge list or -qpu-config.
+    const bool needCalib =
+        couplingFromCalib || readoutSubgraph || !PulseCalib.getValue().empty();
+    if (needCalib) {
+      if (PulseCalib.getValue().empty()) {
+        llvm::errs() << (readoutSubgraph ? "-readout-subgraph" : "-sabre-coupling-map=auto")
+                     << " requires -pulse-calib\n";
+        return 1;
       }
-      i = (sep == std::string::npos) ? s.size() : sep + 1;
+      if (!calib.loadFromFile(PulseCalib.getValue())) {
+        llvm::errs() << "Failed to load calibration: " << PulseCalib.getValue()
+                     << "\n";
+        return 1;
+      }
+    }
+    if (couplingFromCalib) {
+      sabreOpts.couplingEdges = calib.couplingEdges();
+      if (sabreOpts.couplingEdges.empty()) {
+        llvm::errs() << "Calibration has no coupler_metrics edges: "
+                     << PulseCalib.getValue() << "\n";
+        return 1;
+      }
+      llvm::errs() << "[sabre] coupling edges=" << sabreOpts.couplingEdges.size()
+                   << " from " << PulseCalib.getValue() << "\n";
+    } else {
+      std::string s = sabre_coupling_map.getValue();
+      for (size_t i = 0; i < s.size(); ) {
+        size_t sep = s.find(';', i);
+        std::string pair = (sep == std::string::npos) ? s.substr(i) : s.substr(i, sep - i);
+        size_t c = pair.find(',');
+        if (c != std::string::npos) {
+          int a = std::stoi(pair.substr(0, c));
+          int b = std::stoi(pair.substr(c + 1));
+          sabreOpts.couplingEdges.push_back({a, b});
+        }
+        i = (sep == std::string::npos) ? s.size() : sep + 1;
+      }
+    }
+    if (sabreOpts.couplingEdges.empty()) {
+      llvm::errs() << "SABRE coupling map is empty\n";
+      return 1;
     }
     if ((sabreHeuristic != "basic" && sabreHeuristic != "lookahead" &&
          sabreHeuristic != "decay") || sabreLayoutTrials < 1 ||
@@ -203,6 +282,39 @@ int main(int argc, char** argv) {
     sabreOpts.swapTrials = sabreSwapTrials;
     sabreOpts.maxIterations = sabreIterations;
     sabreOpts.seed = sabreSeed;
+    sabreOpts.mapBeforeOptimization = sabreMapBeforeOpt;
+    if (needCalib) {
+      int maxId = 0;
+      for (const auto& e : sabreOpts.couplingEdges)
+        maxId = std::max(maxId, std::max(e.first, e.second));
+      sabreOpts.noiseWidth = maxId + 1;
+      std::vector<double> lengths;
+      lengths.reserve(sabreOpts.couplingEdges.size());
+      for (const auto& e : sabreOpts.couplingEdges) {
+        auto len = calib.czLengthNs(e.first, e.second);
+        lengths.push_back(len ? *len : 80.0);
+      }
+      sabreOpts.twoQubitError = qllvm::sabre::twoQubitErrorFromLengths(
+          sabreOpts.noiseWidth, sabreOpts.couplingEdges, lengths);
+    }
+    if (readoutSubgraph) {
+      int maxId = std::max(0, sabreOpts.noiseWidth - 1);
+      std::vector<double> fidelity(static_cast<size_t>(maxId) + 1, -1.0);
+      bool any = false;
+      for (int q = 0; q <= maxId; ++q) {
+        const qllvm::LqcloudQubitTiming* timing = calib.qubit(q);
+        if (!timing) continue;
+        double f = timing->assignmentFidelity();
+        if (f < 0.0) continue;
+        fidelity[static_cast<size_t>(q)] = f;
+        any = true;
+      }
+      if (!any) {
+        llvm::errs() << "Calibration has no measure_f0/measure_f1 readout fidelities\n";
+        return 1;
+      }
+      sabreOpts.readoutFidelity = std::move(fidelity);
+    }
     opts.sabreOptions = sabreOpts;
   }
 
@@ -210,6 +322,11 @@ int main(int argc, char** argv) {
 
   if (!qrt.getValue().empty()) opts.extraArgs["qrt"] = qrt.getValue();
   if (!shots.getValue().empty()) opts.extraArgs["shots"] = shots.getValue();
+  if (!chip.getValue().empty()) opts.extraArgs["chip"] = chip.getValue();
+  if (!PulseCalib.getValue().empty()) opts.extraArgs["pulse_calib"] = PulseCalib.getValue();
+  if (!PulseLayout.getValue().empty()) opts.extraArgs["pulse_layout"] = PulseLayout.getValue();
+  if (LogicalPulseSchedule.getValue())
+    opts.extraArgs["logical_pulse_schedule"] = "1";
 #ifndef ZHUYU
   if (!placement.getValue().empty()) opts.extraArgs["placement"] = placement.getValue();
 #endif

@@ -15,6 +15,7 @@ add_library(qllvm-backend STATIC
   backends/origin_quantum/QirToOriginir.cpp
   backends/TrappedIonqasm/QirToIonQasm.cpp
   backends/IonQasmBackend.cpp
+  backends/lqcloud/LqcloudCalib.cpp
 
 
 

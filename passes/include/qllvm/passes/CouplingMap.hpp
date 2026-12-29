@@ -25,7 +25,10 @@ namespace sabre {
 
 class CouplingMap {
 public:
-  explicit CouplingMap(const std::vector<std::pair<int, int>>& edges);
+  /// minQubits keeps isolated ids below the device width in the distance matrix
+  /// when the edge list is only an induced subgraph.
+  explicit CouplingMap(const std::vector<std::pair<int, int>>& edges,
+                       int minQubits = 0);
   int numQubits() const { return num_qubits_; }
   bool adjacent(int p, int q) const;
   int distance(int p, int q) const;

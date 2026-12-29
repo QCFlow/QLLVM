@@ -34,12 +34,14 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR.h"
 #include "openqasmv3_mlir_generator.hpp"
+#include "optimizations/ReadoutMappingPass.hpp"
 #include "pass_manager.hpp"
 #include "optimizations/PhaseGadgetRemovalPass.hpp"
 #include "optimizations/LinearReversiblePass.hpp"
 #include "qllvm-mlir-helper.hpp"
 #include "qllvm/BackendOptions.hpp"
 #include "qllvm/BackendRegistry.hpp"
+#include "SabreMlir.hpp"
 #include "qllvm/passes/DecomposeSwapQirPass.hpp"
 #include "qllvm/passes/SabrePass.hpp"
 #include "qllvm/passes/u3_to_rphi.hpp"
@@ -245,99 +247,158 @@ CompilationResult runCompilationPipeline(const CompilationOptions& opts) {
   if (opts.emitBackend == "originquantum"){
     turn_to_u3 = true;
   }
-  
-  const bool directProgram = opts.extraArgs.count("input_backend") &&
-                             opts.extraArgs.at("input_backend") == "program-json";
-  const char *disablePhaseGadgets = std::getenv("QLLVM_DISABLE_PHASE_GADGETS");
-  if (!directProgram && opts.optLevel >= 1 && !opts.customPassSequenceFile && !opts.synOpt && !opts.randomSeq &&
-      !(disablePhaseGadgets && std::string(disablePhaseGadgets) == "1"))
-    pm.addPass(std::make_unique<qllvm::PhaseGadgetRemovalPass>());
-  const char *disableLinear = std::getenv("QLLVM_DISABLE_LINEAR_OPT");
-  if (!directProgram && opts.optLevel >= 1 && !opts.customPassSequenceFile && !opts.synOpt && !opts.randomSeq &&
-      !(disableLinear && std::string(disableLinear) == "1"))
-    pm.addPass(std::make_unique<qllvm::LinearReversiblePass>());
-  pm.addPass(std::make_unique<qllvm::DecomposemultiPass>());
-  if (opts.optLevel == 0){
-    pm.addPass(std::make_unique<qllvm::Check_gate>());
-    // pm.addPass(std::make_unique<qllvm::InputStatePreambleOptimization>());
-  }
 
-  if (directProgram && (opts.customPassSequenceFile || opts.synOpt || opts.randomSeq || opts.basicGateSet ||
-                        opts.sabreOptions.has_value())) {
-    result.exitCode = 1;
-    result.errorMessage = "[program-json] v0.1 uses a validated static schedule; custom synthesis, basis conversion and routing are not enabled";
-    return result;
-  }
-  if (directProgram && opts.optLevel >= 1) {
-    // Modified 2026-11-24: synthesis passes need separate validation on the
-    // object import representation. Enable only the tested local reductions.
-    mark("direct-conservative-optimization");
-    pm.addPass(std::make_unique<qllvm::SingleQubitIdentityPairRemovalPass>());
-    pm.addPass(std::make_unique<qllvm::CNOTIdentityPairRemovalPass>());
-    pm.addPass(std::make_unique<qllvm::DuplicateResetRemovalPass>());
-  } else if (opts.optLevel >= 1) {
-    if (opts.customPassSequenceFile) {
-      std::ifstream infile(*opts.customPassSequenceFile);
-      if (!infile.is_open()) {
-        result.exitCode = 1;
-        result.errorMessage = "Failed to open custom pass sequence file.";
-        return result;
-      }
-      std::string buf;
-      while (std::getline(infile, buf)) {
-        if (buf.find_first_not_of(" \t\r") == std::string::npos) continue;
-        size_t consumed = 0;
-        int pass = std::stoi(buf, &consumed);
-        if (pass < 0 || pass > 10 || buf.find_first_not_of(" \t\r", consumed) != std::string::npos) {
-          result.exitCode = 1;
-          result.errorMessage = "Invalid custom pass identifier: " + buf;
-          return result;
-        }
-        pmOpts.customPassSequence.push_back(pass);
-      }
-      qllvm::configureOptimizationPasses(pm, pmOpts, &pmStats);
-      // Custom ordering changes the optimization schedule, not the target alphabet.
-      if (!pmOpts.basicGateSet.empty())
-        pm.addPass(std::make_unique<qllvm::trans_basicgate>(pmOpts.basicGateSet));
-    } else if (opts.synOpt || opts.randomSeq) {
-      pmOpts.customPassSequence = getPassSequence(pmOpts.boolArgs);
-      qllvm::configureOptimizationPasses(pm, pmOpts, &pmStats);
-    } else if (!pmOpts.basicGateSet.empty()) {
-      qllvm::configureOptimizationPasses(pm, pmOpts, nullptr);
-    } else {
-      qllvm::configureOptimizationPasses(pm, pmOpts, nullptr);
+  // Copy so the mapping pass can record the physical set. The pipeline
+  // argument is const; SABRE below reads this same copy.
+  std::optional<sabre::SabreOptions> sabreOptions = opts.sabreOptions;
+  // Noise-aware compilation and the -sabre-cpp flow map first, then run the
+  // passes selected by -O.
+  const bool mapBeforeOptimization =
+      sabreOptions && sabreOptions->enabled() &&
+      (sabreOptions->mapBeforeOptimization ||
+       !sabreOptions->readoutFidelity.empty() ||
+       !sabreOptions->twoQubitError.empty());
+
+  auto addReadoutMapping = [&](mlir::PassManager& targetPm) {
+    if (sabreOptions && !sabreOptions->readoutFidelity.empty() &&
+        !sabreOptions->initialLayout) {
+      targetPm.addPass(std::make_unique<qllvm::ReadoutMappingPass>(
+          sabreOptions->couplingEdges, sabreOptions->readoutFidelity,
+          &sabreOptions->allowedPhysical, sabreOptions->twoQubitError));
     }
-  }
+  };
 
-  if (!pmOpts.basicGateSet.empty() && opts.optLevel == 0) {
-    pm.addPass(std::make_unique<qllvm::trans_basicgate>(pmOpts.basicGateSet));
-  }
-  
-  if (turn_to_u3){
-    pm.addPass(std::make_unique<qllvm::Merge_u3_gate>());
-  }
+  auto addMasterOptimizationPasses = [&](mlir::PassManager& targetPm,
+                                         bool includeDecomposeMulti) -> bool {
+    const bool directProgram = opts.extraArgs.count("input_backend") &&
+                               opts.extraArgs.at("input_backend") == "program-json";
+    const char *disablePhaseGadgets = std::getenv("QLLVM_DISABLE_PHASE_GADGETS");
+    if (!directProgram && opts.optLevel >= 1 && !opts.customPassSequenceFile && !opts.synOpt && !opts.randomSeq &&
+        !(disablePhaseGadgets && std::string(disablePhaseGadgets) == "1"))
+      targetPm.addPass(std::make_unique<qllvm::PhaseGadgetRemovalPass>());
+    const char *disableLinear = std::getenv("QLLVM_DISABLE_LINEAR_OPT");
+    if (!directProgram && opts.optLevel >= 1 && !opts.customPassSequenceFile && !opts.synOpt && !opts.randomSeq &&
+        !(disableLinear && std::string(disableLinear) == "1"))
+      targetPm.addPass(std::make_unique<qllvm::LinearReversiblePass>());
+    if (includeDecomposeMulti)
+      targetPm.addPass(std::make_unique<qllvm::DecomposemultiPass>());
+    if (opts.optLevel == 0){
+      targetPm.addPass(std::make_unique<qllvm::Check_gate>());
+      // pm.addPass(std::make_unique<qllvm::InputStatePreambleOptimization>());
+    }
 
+    if (directProgram && (opts.customPassSequenceFile || opts.synOpt || opts.randomSeq || opts.basicGateSet ||
+                          opts.sabreOptions.has_value())) {
+      result.exitCode = 1;
+      result.errorMessage = "[program-json] v0.1 uses a validated static schedule; custom synthesis, basis conversion and routing are not enabled";
+      return false;
+    }
+    if (directProgram && opts.optLevel >= 1) {
+      // Modified 2026-11-24: synthesis passes need separate validation on the
+      // object import representation. Enable only the tested local reductions.
+      mark("direct-conservative-optimization");
+      targetPm.addPass(std::make_unique<qllvm::SingleQubitIdentityPairRemovalPass>());
+      targetPm.addPass(std::make_unique<qllvm::CNOTIdentityPairRemovalPass>());
+      targetPm.addPass(std::make_unique<qllvm::DuplicateResetRemovalPass>());
+    } else if (opts.optLevel >= 1) {
+      if (opts.customPassSequenceFile) {
+        std::ifstream infile(*opts.customPassSequenceFile);
+        if (!infile.is_open()) {
+          result.exitCode = 1;
+          result.errorMessage = "Failed to open custom pass sequence file.";
+          return false;
+        }
+        std::string buf;
+        while (std::getline(infile, buf)) {
+          if (buf.find_first_not_of(" \t\r") == std::string::npos) continue;
+          size_t consumed = 0;
+          int pass = std::stoi(buf, &consumed);
+          if (pass < 0 || pass > 10 || buf.find_first_not_of(" \t\r", consumed) != std::string::npos) {
+            result.exitCode = 1;
+            result.errorMessage = "Invalid custom pass identifier: " + buf;
+            return false;
+          }
+          pmOpts.customPassSequence.push_back(pass);
+        }
+        qllvm::configureOptimizationPasses(targetPm, pmOpts, &pmStats);
+        // Custom ordering changes the optimization schedule, not the target alphabet.
+        if (!pmOpts.basicGateSet.empty())
+          targetPm.addPass(std::make_unique<qllvm::trans_basicgate>(pmOpts.basicGateSet));
+      } else if (opts.synOpt || opts.randomSeq) {
+        pmOpts.customPassSequence = getPassSequence(pmOpts.boolArgs);
+        qllvm::configureOptimizationPasses(targetPm, pmOpts, &pmStats);
+      } else if (!pmOpts.basicGateSet.empty()) {
+        qllvm::configureOptimizationPasses(targetPm, pmOpts, nullptr);
+      } else {
+        qllvm::configureOptimizationPasses(targetPm, pmOpts, nullptr);
+      }
+    }
 
-  if (opts.circuitState) {
-    pm.addPass(std::make_unique<qllvm::circuitState2>(pmOpts.boolArgs, pmStats.passes_count[CIRUIT_STATE2]));
-  }
-  if (opts.emitBackend == "Trappedion-backend"){
-    pm.addPass(std::make_unique<qllvm::turn_to_phasedx>());
-  }
+    if (!pmOpts.basicGateSet.empty() && opts.optLevel == 0) {
+      targetPm.addPass(std::make_unique<qllvm::trans_basicgate>(pmOpts.basicGateSet));
+    }
+    
+    if (turn_to_u3){
+      targetPm.addPass(std::make_unique<qllvm::Merge_u3_gate>());
+    }
 
-  if (mlir::failed(pm.run((*module).getOperation()))) {
-    result.exitCode = 1;
-    result.errorMessage = "[qllvm-compile] MLIR optimization failed.";
-    return result;
+    if (opts.circuitState) {
+      targetPm.addPass(std::make_unique<qllvm::circuitState2>(pmOpts.boolArgs, pmStats.passes_count[CIRUIT_STATE2]));
+    }
+    if (opts.emitBackend == "Trappedion-backend"){
+      targetPm.addPass(std::make_unique<qllvm::turn_to_phasedx>());
+    }
+    return true;
+  };
+
+  bool sabreOnMlir = false;
+  if (!mapBeforeOptimization) {
+    if (!addMasterOptimizationPasses(pm, true)) return result;
+
+    if (mlir::failed(pm.run((*module).getOperation()))) {
+      result.exitCode = 1;
+      result.errorMessage = "[qllvm-compile] MLIR optimization failed.";
+      return result;
+    }
+    if (sabreOptions && sabreOptions->enabled())
+      sabreOnMlir = qllvm::sabre::applySabreInMlir(*module, *sabreOptions);
+  } else {
+    // Mapping: expand multi-qubit gates so SABRE routes each two-qubit
+    // interaction, then place and route. Basis translation and the -O passes
+    // stay after the layout.
+    pm.addPass(std::make_unique<qllvm::DecomposemultiPass>());
+    addReadoutMapping(pm);
+    if (mlir::failed(pm.run((*module).getOperation()))) {
+      result.exitCode = 1;
+      result.errorMessage = "[qllvm-compile] MLIR mapping failed.";
+      return result;
+    }
+    if (sabreOptions && sabreOptions->enabled())
+      sabreOnMlir = qllvm::sabre::applySabreInMlir(*module, *sabreOptions);
+
+    mlir::PassManager pmOpt(&context);
+    mlir::applyPassManagerCLOptions(pmOpt);
+    if (opts.traceTimings)
+      pmOpt.addInstrumentation(std::make_unique<ProgressTiming>(timingStart));
+    // SABRE leaves swap, and gates such as cp are still outside the basis.
+    // Translate before cancellation; those passes are not equivalent on cp.
+    if (!pmOpts.basicGateSet.empty())
+      pmOpt.addPass(std::make_unique<qllvm::trans_basicgate>(pmOpts.basicGateSet));
+    if (!addMasterOptimizationPasses(pmOpt, false)) return result;
+    if (mlir::failed(pmOpt.run((*module).getOperation()))) {
+      result.exitCode = 1;
+      result.errorMessage = "[qllvm-compile] MLIR optimization failed.";
+      return result;
+    }
   }
   mark("optimization-end");
   if (opts.traceTimings) {
     const auto &cache = synthesisCacheScope.cache;
     std::cerr << "[qllvm-synthesis-cache] hits="
-              << cache.matrices1q.hits + cache.sequences1q.hits + cache.matrices2q.hits
+              << cache.sequences1q.hits + cache.expand2q.hits
               << " misses="
-              << cache.matrices1q.misses + cache.sequences1q.misses + cache.matrices2q.misses
-              << " bytes=" << cache.matrices1q.bytes + cache.sequences1q.bytes + cache.matrices2q.bytes
+              << cache.sequences1q.misses + cache.expand2q.misses
+              << " bytes=" << cache.sequences1q.bytes + cache.expand2q.bytes
               << std::endl;
   }
   
@@ -399,7 +460,7 @@ CompilationResult runCompilationPipeline(const CompilationOptions& opts) {
   // reorder __quantum__qis__* calls, which breaks the circuit order that
   // CircuitExtractor/Sabre assume and makes mapped output non-equivalent.
   const bool sabreEnabled =
-      opts.sabreOptions.has_value() && opts.sabreOptions->enabled();
+      sabreOptions.has_value() && sabreOptions->enabled();
   // QASM export observes classical stores/CFG that LLVM DCE may erase.
   // Retain this representation; O1 quantum MLIR transformations remain active.
   const bool preserveExportDataflow = opts.emitBackend == "qasm-backend";
@@ -412,10 +473,13 @@ CompilationResult runCompilationPipeline(const CompilationOptions& opts) {
     }
   }
 
-  // SABRE mapping (Strategy B: modify LLVM IR before QirToQasm)
-  if (opts.sabreOptions.has_value() && opts.sabreOptions->enabled()) {
-    std::string kernelName = opts.kernelName.empty() ? fname : opts.kernelName;
-    qllvm::sabre::runSabre(llvmModule.get(), *opts.sabreOptions, kernelName);
+  // MLIR SABRE already placed the circuit. The LLVM path remains for modules
+  // that are not a single straight-line register.
+  if (sabreOptions.has_value() && sabreOptions->enabled()) {
+    if (!sabreOnMlir) {
+      std::string kernelName = opts.kernelName.empty() ? fname : opts.kernelName;
+      qllvm::sabre::runSabre(llvmModule.get(), *sabreOptions, kernelName);
+    }
     // std::cout << "================================================" << std::endl;
     // llvmModule->dump();
     

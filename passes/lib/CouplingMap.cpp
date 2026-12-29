@@ -24,14 +24,16 @@
 namespace qllvm {
 namespace sabre {
 
-CouplingMap::CouplingMap(const std::vector<std::pair<int, int>>& edges) {
+CouplingMap::CouplingMap(const std::vector<std::pair<int, int>>& edges,
+                         int minQubits) {
   edges_ = edges;
   std::set<int> qubits;
   for (const auto& e : edges_) {
     qubits.insert(e.first);
     qubits.insert(e.second);
   }
-  num_qubits_ = qubits.empty() ? 0 : (*qubits.rbegin()) + 1;
+  int fromEdges = qubits.empty() ? 0 : (*qubits.rbegin()) + 1;
+  num_qubits_ = std::max(fromEdges, std::max(0, minQubits));
   computeDistanceMatrix();
 }
 

@@ -12,13 +12,13 @@
  * that they have been altered from the originals.
  */
 /*******************************************************************************
- * Modified November 2026: deterministic multiple routing trials.
  * SabreSwap: SWAP-based routing for coupling map
  *******************************************************************************/
 #pragma once
 
 #include "qllvm/passes/CircuitExtractor.hpp"
 #include "qllvm/passes/CouplingMap.hpp"
+#include "qllvm/passes/DeviceNoise.hpp"
 #include "qllvm/passes/SabreOptions.hpp"
 #include <llvm/IR/Value.h>
 #include <vector>
@@ -42,12 +42,23 @@ struct SwapInsertion {
   llvm::CallInst* swapCall = nullptr;
 };
 
+/// One executed gate, or one SWAP, in the order the router applied them.
+struct RouteStep {
+  int gateIndex = -1;
+  int v0 = -1;
+  int v1 = -1;
+  bool isSwap() const { return gateIndex < 0; }
+};
+
 struct SabreSwapResult {
   std::vector<SwapInsertion> insertions;
+  std::vector<RouteStep> schedule;
+  /// Physical index of every logical, including ancilla waypoints, before routing.
+  std::vector<int> routingLayout;
   std::vector<int> finalLayout;
   /// layout[v] = physical index for logical v, captured immediately before each
-  /// gate executes. Simulation schedules the earliest ready gate only so this
-  /// matches linear IR order in applyPhysicalLayoutQir.
+  /// gate executes. Gates run in program order so SWAP insertions stay in
+  /// front of the first gate that still needs them.
   std::vector<std::vector<int>> layoutBeforeGate;
 };
 
@@ -59,8 +70,11 @@ public:
 private:
   const CouplingMap& coupling_;
   SabreOptions opts_;
-  SabreSwapResult runTrial(const Circuit& circ,
-                           const std::vector<int>& initialLayout, unsigned seed);
+  DeviceNoise noise_;
+  double scoreSwap(int v0, int v1, const std::vector<int>& layout,
+                  const std::vector<int>& frontLayerGates,
+                  const std::vector<int>& extendedGates,
+                  const std::vector<double>& decay, const Circuit& circ);
 };
 
 }  // namespace sabre

@@ -332,7 +332,7 @@ def main(argv=None):
         parser.add_argument('-mpiq-config', metavar='config.json',
                         help='MPIQ hardware config (hardware mode; optional for mock runtime).')
         parser.add_argument('-qpu-config',help='specify file name containing backend qpu configuration.')
-        parser.add_argument('-sabre-cpp',help='use C++ SABRE mapping at LLVM IR stage instead of Qiskit (requires -initial-mapping -qpu-config with qasm-backend).')
+        parser.add_argument('-sabre-cpp',help='use C++ SABRE layout/routing in MLIR before optimization instead of Qiskit mapping. Coupling comes from -qpu-config connectivity.')
         parser.add_argument('-kernel',help='specify domain-specific kernel algorithm, use specific optimization methods for kernel circuits.')
         parser.add_argument('-backend-topology',help='specify target topology for specific kernel algorithm circuit.')
         parser.add_argument('-shots', metavar=('n_shots'), nargs=1,help='provide the number of shots to execute on shot-enabled backend.')
@@ -1655,7 +1655,16 @@ def main(argv=None):
             cfg = BACKEND_CONFIG[backend_name]
             extra_args.append(cfg['emit_arg'])
             extra_args.append('-output-path=' + base_name + cfg['output_suffix'])
-            if use_sabre_cpp and Qasmmap and connectivity_initial and not has_classical_if:
+            if use_sabre_cpp:
+                extra_args.append('-sabre-map-before-opt')
+                if has_classical_if:
+                    print(bcolors.FAIL + '[qllvm] -sabre-cpp does not support classical if() control flow' + bcolors.ENDC,
+                          file=sys.stderr)
+                    exit(1)
+                if not (Qasmmap and connectivity_initial):
+                    print(bcolors.FAIL + '[qllvm] -sabre-cpp requires -qpu-config connectivity' + bcolors.ENDC,
+                          file=sys.stderr)
+                    exit(1)
                 sabre_edges = ';'.join(f"{e[0]},{e[1]}" for e in connectivity_initial)
                 extra_args.append('-sabre-coupling-map=' + sabre_edges)
 

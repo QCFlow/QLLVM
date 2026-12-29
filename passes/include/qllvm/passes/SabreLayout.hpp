@@ -19,10 +19,16 @@
 #include "qllvm/passes/CircuitExtractor.hpp"
 #include "qllvm/passes/CouplingMap.hpp"
 #include "qllvm/passes/SabreOptions.hpp"
+#include <optional>
 #include <vector>
 
 namespace qllvm {
 namespace sabre {
+
+/// Layout with no SWAPs, ranked by DeviceNoise cost. Search is limited to
+/// opts.allowedPhysical when that set is non-empty.
+std::optional<std::vector<int>> findSwapFreeLayout(
+    const Circuit& circ, const CouplingMap& coupling, const SabreOptions& opts);
 
 class SabreLayout {
 public:

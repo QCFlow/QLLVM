@@ -13,7 +13,6 @@
  */
 
 /*******************************************************************************
- * Modified November 2026: validate region/placement and emit routing metadata.
  * SabrePass - LLVM New PM integration + IR modification (Strategy B)
  *******************************************************************************/
 
@@ -21,6 +20,7 @@
 #include "qllvm/passes/ApplyLayoutQirPass.hpp"
 #include "qllvm/passes/CircuitExtractor.hpp"
 #include "qllvm/passes/CouplingMap.hpp"
+#include "qllvm/passes/PlacementCost.hpp"
 #include "qllvm/passes/SabreLayout.hpp"
 #include "qllvm/passes/SabreSwap.hpp"
 
@@ -31,10 +31,9 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/ErrorHandling.h>
+#include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
-#include <fstream>
-#include <set>
 #include <vector>
 
 namespace qllvm {
@@ -126,6 +125,38 @@ llvm::Function* findKernel(llvm::Module& M, const std::string& kernelName) {
   return nullptr;
 }
 
+/// A qubit operand QirToLqms can see: load of a bitcast of array_get_element_ptr.
+llvm::LoadInst* findPrototypeQubitLoad(llvm::Function* kernel) {
+  if (!kernel) return nullptr;
+  for (auto& BB : *kernel) {
+    for (auto& I : BB) {
+      auto* LI = llvm::dyn_cast<llvm::LoadInst>(&I);
+      if (!LI) continue;
+      auto* BC = llvm::dyn_cast<llvm::BitCastInst>(LI->getPointerOperand());
+      if (!BC) continue;
+      auto* GEP = llvm::dyn_cast<llvm::CallInst>(BC->getOperand(0));
+      if (!GEP || !GEP->getCalledFunction()) continue;
+      if (GEP->getCalledFunction()->getName() ==
+          "__quantum__rt__array_get_element_ptr_1d")
+        return LI;
+    }
+  }
+  return nullptr;
+}
+
+llvm::Value* loadLogicalQubit(llvm::IRBuilder<>& builder, llvm::Value* alloc,
+                             llvm::Function* gepFn, int logical,
+                             llvm::LoadInst* prototype) {
+  auto* i64Ty = llvm::Type::getInt64Ty(builder.getContext());
+  auto* idx = llvm::ConstantInt::get(i64Ty, (uint64_t)logical);
+  llvm::CallInst* gep = builder.CreateCall(gepFn, {alloc, idx});
+  auto* bitcast = llvm::cast<llvm::BitCastInst>(prototype->getPointerOperand());
+  llvm::Value* ptr = builder.CreateBitCast(gep, bitcast->getType());
+  auto* load = builder.CreateLoad(prototype->getType(), ptr);
+  load->setAlignment(prototype->getAlign());
+  return load;
+}
+
 llvm::Function* getSwapFunc(llvm::Module& M) {
   llvm::Function* F = M.getFunction("__quantum__qis__swap");
   if (F) return F;
@@ -146,14 +177,6 @@ llvm::PreservedAnalyses SabrePass::run(llvm::Module& M,
   llvm::Function* kernel = findKernel(M, opts_.kernelName);
   if (!kernel) return llvm::PreservedAnalyses::all();
 
-  // A circuit extraction in block-list order cannot represent branch/loop
-  // semantics. Reject explicitly rather than silently treating it as a circuit.
-  if (kernel->size() != 1)
-    llvm::report_fatal_error("SABRE supports branch-free, loop-free quantum kernels; "
-                             "this is a control-flow restriction, not a topology restriction.");
-  for (const auto& edge : opts_.couplingEdges)
-    if (edge.first < 0 || edge.second < 0 || edge.first == edge.second)
-      llvm::report_fatal_error("SABRE requires nonnegative distinct coupling endpoints.");
   CouplingMap coupling(opts_.couplingEdges);
   const int numPhys = coupling.numQubits();
   if (numPhys <= 0) return llvm::PreservedAnalyses::all();
@@ -162,17 +185,7 @@ llvm::PreservedAnalyses SabrePass::run(llvm::Module& M,
   if (!qubitAllocStats(kernel, maxChunk, sumChunks))
     return llvm::PreservedAnalyses::all();
   if (maxChunk > numPhys || sumChunks > numPhys)
-    llvm::report_fatal_error("SABRE device has fewer qubits than the kernel.");
-  for (int p = 0; p < numPhys; ++p)
-    if (coupling.distance(0, p) < 0)
-      llvm::report_fatal_error("SABRE currently requires a connected coupling graph.");
-  if (opts_.initialLayout) {
-    const auto& mapping = *opts_.initialLayout;
-    std::set<int> unique(mapping.begin(), mapping.end());
-    if ((int)mapping.size() != numPhys || (int)unique.size() != numPhys ||
-        *unique.begin() != 0 || *unique.rbegin() != numPhys - 1)
-      llvm::report_fatal_error("SABRE initial layout must permute all physical indices.");
-  }
+    return llvm::PreservedAnalyses::all();
 
   if (!expandQubitAllocToCouplingSize(kernel, numPhys))
     return llvm::PreservedAnalyses::all();
@@ -184,11 +197,69 @@ llvm::PreservedAnalyses SabrePass::run(llvm::Module& M,
   if (circ.numQubits > coupling.numQubits())
     return llvm::PreservedAnalyses::all();
 
-  SabreLayout layout(coupling, opts_);
-  std::vector<int> initialLayout = layout.run(circ);
+  // The MLIR readout-mapping pass already chose the physical qubits from
+  // q.qalloc. Alloc padding above makes circ.numQubits look like the device
+  // width; put it back to the logical register so layout stays inside the patch.
+  // Circuits that do not stay in one MLIR block are routed here. Search the
+  // averaged score and the summed score separately and keep fewer SWAPs.
+  auto routeOnce = [&](bool normalize, std::vector<int>& initialLayout,
+                       SabreSwapResult& result) {
+    SabreOptions routeOpts = opts_;
+    routeOpts.selectBothLayerCosts = false;
+    routeOpts.normalizeLayerCost = normalize;
+    CouplingMap fullCoupling(opts_.couplingEdges, numPhys);
+    SabreLayout layoutPass(fullCoupling, routeOpts);
+    initialLayout = layoutPass.run(circ);
 
-  SabreSwap swap(coupling, opts_);
-  auto result = swap.run(circ, initialLayout);
+    std::vector<std::pair<int, int>> routeEdges = opts_.couplingEdges;
+    if (!opts_.allowedPhysical.empty() && !opts_.initialLayout) {
+      std::vector<char> inPatch(numPhys, 0);
+      for (int q : opts_.allowedPhysical) {
+        if (q >= 0 && q < numPhys) inPatch[q] = 1;
+      }
+      CircuitProfile prof = profileCircuit(circ);
+      bool usedInPatch = true;
+      for (int i = 0; i < circ.numQubits && usedInPatch; ++i) {
+        if (i >= (int)prof.used.size() || !prof.used[i]) continue;
+        if (i >= (int)initialLayout.size()) {
+          usedInPatch = false;
+          break;
+        }
+        int p = initialLayout[i];
+        if (p < 0 || p >= numPhys || !inPatch[p]) usedInPatch = false;
+      }
+      const bool tightPatch =
+          (int)opts_.allowedPhysical.size() <= circ.numQubits;
+      if (usedInPatch && !tightPatch) {
+        std::vector<std::pair<int, int>> induced;
+        for (const auto& e : opts_.couplingEdges) {
+          if (e.first >= 0 && e.second >= 0 && e.first < numPhys &&
+              e.second < numPhys && inPatch[e.first] && inPatch[e.second])
+            induced.push_back(e);
+        }
+        if (!induced.empty()) routeEdges = std::move(induced);
+      } else {
+        routeOpts.allowedPhysical.clear();
+      }
+    }
+
+    CouplingMap routeCoupling(routeEdges, numPhys);
+    SabreSwap swap(routeCoupling, routeOpts);
+    result = swap.run(circ, initialLayout);
+  };
+  std::vector<int> initialLayout;
+  SabreSwapResult result;
+  routeOnce(true, initialLayout, result);
+  if (opts_.selectBothLayerCosts && opts_.heuristic != "basic" &&
+      circ.gates.size() < 500) {
+    std::vector<int> sumLayout;
+    SabreSwapResult sumResult;
+    routeOnce(false, sumLayout, sumResult);
+    if (sumResult.insertions.size() < result.insertions.size()) {
+      initialLayout = std::move(sumLayout);
+      result = std::move(sumResult);
+    }
+  }
 
   bool routingComplete = true;
   for (size_t gi = 0; gi < circ.gates.size(); ++gi) {
@@ -261,15 +332,17 @@ llvm::PreservedAnalyses SabrePass::run(llvm::Module& M,
         llvm::Value* val1 = ins.val1;
 
         if ((!val0 || !val1) && gepFn && circ.qubitArrayAlloc) {
-          llvm::IRBuilder<> builder(insertPt);
-          auto* i64Ty = llvm::Type::getInt64Ty(M.getContext());
-          if (!val0) {
-            auto* idx = llvm::ConstantInt::get(i64Ty, ins.v0);
-            val0 = builder.CreateCall(gepFn, {circ.qubitArrayAlloc, idx});
-          }
-          if (!val1) {
-            auto* idx = llvm::ConstantInt::get(i64Ty, ins.v1);
-            val1 = builder.CreateCall(gepFn, {circ.qubitArrayAlloc, idx});
+          // A bare element pointer is invisible to QirToLqms, which only
+          // records loads. Emit the same load the rest of the kernel uses.
+          llvm::LoadInst* prototype = findPrototypeQubitLoad(kernel);
+          if (prototype) {
+            llvm::IRBuilder<> builder(insertPt);
+            if (!val0)
+              val0 = loadLogicalQubit(builder, circ.qubitArrayAlloc, gepFn,
+                                     ins.v0, prototype);
+            if (!val1)
+              val1 = loadLogicalQubit(builder, circ.qubitArrayAlloc, gepFn,
+                                     ins.v1, prototype);
           }
         }
 
@@ -296,29 +369,6 @@ llvm::PreservedAnalyses SabrePass::run(llvm::Module& M,
       modified = true;
   }
 
-  if (!opts_.reportPath.empty()) {
-    std::ofstream report(opts_.reportPath);
-    if (!report) llvm::report_fatal_error("Cannot write SABRE report.");
-    auto vectorJson = [&](const std::vector<int>& v) {
-      report << "[";
-      for (size_t i = 0; i < v.size(); ++i) {
-        if (i) report << ",";
-        report << v[i];
-      }
-      report << "]";
-    };
-    report << "{\n  \"initial_layout\": ";
-    vectorJson(initialLayout);
-    report << ",\n  \"final_layout\": ";
-    vectorJson(result.finalLayout);
-    report << ",\n  \"inserted_swaps\": " << result.insertions.size()
-           << ",\n  \"layout_trials\": " << opts_.layoutTrials
-           << ",\n  \"swap_trials\": " << opts_.swapTrials
-           << ",\n  \"iterations\": " << opts_.maxIterations
-           << ",\n  \"seed\": " << (opts_.seed ? *opts_.seed : 42)
-           << ",\n  \"heuristic\": \"" << opts_.heuristic << "\"\n}\n";
-    if (!report) llvm::report_fatal_error("Cannot finish SABRE report.");
-  }
   return modified ? llvm::PreservedAnalyses::none()
                   : llvm::PreservedAnalyses::all();
 }

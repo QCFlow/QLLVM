@@ -3,7 +3,7 @@ add_subdirectory(${CMAKE_SOURCE_DIR}/backend ${CMAKE_BINARY_DIR}/backend)
 # SABRE qubit mapping pass
 add_subdirectory(${CMAKE_SOURCE_DIR}/passes ${CMAKE_BINARY_DIR}/passes)
 
-add_llvm_executable(qllvm-compile qllvm-compile.cpp CompilationPipeline.cpp)
+add_llvm_executable(qllvm-compile qllvm-compile.cpp CompilationPipeline.cpp SabreMlir.cpp)
 
 find_package(CURL REQUIRED)
 

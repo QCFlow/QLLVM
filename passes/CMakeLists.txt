@@ -8,6 +8,8 @@ add_library(qllvm-passes STATIC
   lib/DecomposeSwapQirPass.cpp
   lib/SabreSwap.cpp
   lib/SabreLayout.cpp
+  lib/SabreEmbed.cpp
+  lib/PlacementCost.cpp
   lib/SabrePass.cpp
   lib/u3_to_rphi.cpp
 )
