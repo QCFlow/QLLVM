@@ -17,9 +17,10 @@ inline size_t storageBytes(const std::vector<utils::qop_t> &gates) {
   for (const auto &g : gates) bytes += g.first.size() + g.second.size() * sizeof(double);
   return bytes;
 }
-inline size_t storageBytes(const kak::KAK::SynthesisResult &result) {
-  size_t bytes = sizeof(result);
-  if (result) for (const auto &g : *result)
+// Modified: KAK caches verified gate vectors, using the same scoped memo as 1q.
+inline size_t storageBytes(const std::vector<kak::TMP_OP> &result) {
+  size_t bytes = 0;
+  for (const auto &g : result)
     bytes += sizeof(g) + g.name.size() + g.params.size() * sizeof(double) + g.indexs.size() * sizeof(int);
   return bytes;
 }
@@ -40,7 +41,7 @@ template <typename Value> struct Memo {
 };
 struct CompilationCache {
   Memo<std::vector<utils::qop_t>> matrices1q, sequences1q;
-  Memo<kak::KAK::SynthesisResult> matrices2q;
+  Memo<std::vector<kak::TMP_OP>> matrices2q;
 };
 inline thread_local CompilationCache *currentCache = nullptr;
 struct CacheScope {
@@ -61,6 +62,16 @@ inline std::string basisKey(const std::unordered_set<std::string> &basis) {
   for (const auto &name : names) { result += name; result.push_back('\0'); }
   result.push_back('\0');
   return result;
+}
+// Fixed-size Eigen matrices are contiguous. Never round angles or reuse a
+// sequence from a different basis. The 1q and 2q memos are disjoint.
+template <int N>
+std::string matrixKey(const Eigen::Matrix<std::complex<double>, N, N> &matrix,
+                      const std::unordered_set<std::string> &basis) {
+  auto key = basisKey(basis);
+  key.append(reinterpret_cast<const char *>(matrix.data()),
+             matrix.size() * sizeof(*matrix.data()));
+  return key;
 }
 } // namespace synthesis
 } // namespace qllvm

@@ -610,10 +610,16 @@ KAK::referenceUnitary(const Eigen::Matrix4cd &unitary) const {
 }
 
 std::vector<qllvm::kak::TMP_OP> KAK::expand(Eigen::Matrix4cd unitary, std::vector<size_t> bits,std::unordered_set<std::string>  basic_gate_set) {
-  if (auto *cache = qllvm::synthesis::currentCache) {
-    const std::string key = qllvm::synthesis::matrix4cdCacheKey(unitary, basic_gate_set);
+  if (bits.size() != 2 || bits[0] == bits[1]) return {};
+  // Modified: cache only validated gates, keyed by exact coefficients, basis
+  // and ordered operands (the returned TMP_OPs carry these indices).
+  auto *cache = synthesis::currentCache;
+  std::string key;
+  if (cache) {
+    key = synthesis::matrixKey(unitary, basic_gate_set);
+    key.append(reinterpret_cast<const char *>(bits.data()), bits.size() * sizeof(size_t));
     std::vector<qllvm::kak::TMP_OP> cached;
-    if (cache->expand2q.find(key, cached)) return cached;
+    if (cache->matrices2q.find(key, cached)) return cached;
   }
   if (!isUnitary(unitary)) {
     if (synthesis::allowDiagnostic()) std::cerr << "expand: input not unitary\n";
@@ -694,8 +700,7 @@ std::vector<qllvm::kak::TMP_OP> KAK::expand(Eigen::Matrix4cd unitary, std::vecto
     if (synthesis::allowDiagnostic()) std::cerr << "expand: " << error.what() << "\n";
     return {};
   }
-  if (auto *cache = qllvm::synthesis::currentCache)
-    cache->expand2q.insert(qllvm::synthesis::matrix4cdCacheKey(unitary, basic_gate_set), gates);
+  if (cache) cache->matrices2q.insert(key, gates);
   return gates;
 }
 

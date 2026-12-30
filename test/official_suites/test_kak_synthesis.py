@@ -1,9 +1,12 @@
 """Independent operator checks also require useful two-qubit resynthesis."""
 import os
 import random
+import re
+import tempfile
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 from qiskit import QuantumCircuit, qasm2
 from qiskit.quantum_info import Operator
@@ -14,6 +17,37 @@ from instrument_verification import verify_instrument
 
 @unittest.skipUnless(os.environ.get('QLLVM_TEST_COMPILER'), 'Set QLLVM_TEST_COMPILER')
 class KAKSynthesisTests(unittest.TestCase):
+    def test_two_qubit_cache_reuses_a_block_on_different_wires(self):
+        # Only run ConsolidateBlocks, with no 1q input runs to mask KAK misses.
+        circuit = QuantumCircuit(4)
+        for a, b in [(0, 1), (2, 3)]:
+            for _ in range(5):
+                circuit.cx(a, b)
+                circuit.cz(a, b)
+        outputs = []
+        with tempfile.TemporaryDirectory() as folder:
+            passes = Path(folder) / 'passes.txt'
+            passes.write_text('1\n')
+            for disabled in ('0', '1'):
+                with patch.dict(os.environ, QLLVM_DISABLE_SYNTHESIS_CACHE=disabled):
+                    done, text = parser_tests.ParserRegressionTests.compile(
+                        self, qasm2.dumps(circuit), 'O1', 45,
+                        ['-customPassSequence=' + str(passes), '-trace-timings',
+                         '-exact-rotations', '-mlir-disable-threading'])
+                self.assertEqual(done.returncode, 0, done.stderr)
+                stats = re.search(r'\[qllvm-synthesis-cache\] hits=(\d+) misses=(\d+) bytes=(\d+)', done.stderr)
+                self.assertIsNotNone(stats, done.stderr)
+                counts = tuple(map(int, stats.groups()))
+                if disabled == '0':
+                    self.assertTrue(all(counts), counts)
+                else:
+                    self.assertEqual(counts, (0, 0, 0))
+                compiled = qasm2.loads(text, custom_instructions=qasm2.LEGACY_CUSTOM_INSTRUCTIONS)
+                self.assertTrue(Operator(circuit).equiv(Operator(compiled), atol=1e-8, rtol=0))
+                self.assertLess(self.two(compiled), self.two(circuit))
+                outputs.append(text)
+        self.assertEqual(*outputs)
+
     def compile(self, circuit):
         result, text = parser_tests.ParserRegressionTests.compile(
             self, qasm2.dumps(circuit), 'O1', 60,

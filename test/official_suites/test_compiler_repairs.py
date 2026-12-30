@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from qiskit import QuantumCircuit, qasm2
+from qiskit.circuit.library import C3SXGate
 from qiskit.quantum_info import Operator
 
 
@@ -33,6 +34,18 @@ class CompilerRepairTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
                 actual = qasm2.loads(output, custom_instructions=qasm2.LEGACY_CUSTOM_INSTRUCTIONS)
                 self.assertTrue(Operator(expected).equiv(Operator(actual), atol=1e-8, rtol=0))
+
+    def test_c3sqrtx_keeps_controls_and_target(self):
+        for wires in [(0, 1, 2, 3), (3, 0, 2, 1)]:
+            expected = QuantumCircuit(4)
+            expected.append(C3SXGate(), wires)
+            for opt in ('O0', 'O1'):
+                with self.subTest(opt=opt, wires=wires):
+                    result, output = self.compile(qasm2.dumps(expected), opt)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertNotIn('c3sqrtx', output)
+                    actual = qasm2.loads(output, custom_instructions=qasm2.LEGACY_CUSTOM_INSTRUCTIONS)
+                    self.assertTrue(Operator(expected).equiv(Operator(actual), atol=1e-8, rtol=0))
 
     def test_cp_alias_with_both_control_directions(self):
         for opt in ['O0', 'O1']:
